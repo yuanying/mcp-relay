@@ -1,0 +1,56 @@
+{
+  "audience": "mcp-relay",
+  "house": "system:serviceaccount:home:house",
+  "tls_cert": "/etc/relay-tls/tls.crt",
+  "tls_key": "/etc/relay-tls/tls.key",
+  "key_file": "/etc/relay-key/key",
+  "data_dir": "/data/grants",
+  "servers": [
+    {
+      "id": "gmail",
+      "url": "https://gmailmcp.googleapis.com/mcp/v1self",
+      "issuer": "https://accounts.google.com",
+      "authorization_url": "https://accounts.google.com/o/oauth2/v2/auth",
+      "token_url": "https://oauth2.googleapis.com/token",
+      "revoke_url": "https://oauth2.googleapis.com/revoke",
+      "offline_consent": true,
+      "client_file": "/etc/relay-clients/gmail.json",
+      "scopes": [
+        "https://www.googleapis.com/auth/gmail.readonly",
+        "https://www.googleapis.com/auth/gmail.compose",
+        "https://www.googleapis.com/auth/gmail.modify"
+      ]
+    },
+    {
+      "id": "calendar",
+      "url": "https://calendarmcp.googleapis.com/mcp/v1",
+      "issuer": "https://accounts.google.com",
+      "authorization_url": "https://accounts.google.com/o/oauth2/v2/auth",
+      "token_url": "https://oauth2.googleapis.com/token",
+      "revoke_url": "https://oauth2.googleapis.com/revoke",
+      "offline_consent": true,
+      "client_file": "/etc/relay-clients/calendar.json",
+      "scopes": [
+        "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+        "https://www.googleapis.com/auth/calendar.events.freebusy",
+        "https://www.googleapis.com/auth/calendar.events.readonly",
+        "https://www.googleapis.com/auth/calendar.events"
+      ]
+    },
+    {
+      "id": "coros",
+      "url": "https://mcpus.coros.com/mcp",
+      "issuer": "https://mcpus.coros.com",
+      "registration_url": "https://mcpus.coros.com/connect/register",
+      "authorization_url": "https://mcpus.coros.com/oauth2/authorize",
+      "token_url": "https://mcpus.coros.com/oauth2/token",
+      "revoke_url": "https://mcpus.coros.com/oauth2/revoke",
+      "resource": true,
+      "scopes": [
+        "openid",
+        "offline_access",
+        "mcp.tools"
+      ]
+    }
+  ]
+}
