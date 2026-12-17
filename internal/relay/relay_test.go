@@ -76,6 +76,7 @@ func authorized(t *testing.T, s *httptest.Server) *Upstream {
 	if err := u.save(credential{"registered", "access-secret", "refresh-secret", time.Now().Add(time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(u.Wait)
 	return u
 }
 
@@ -107,7 +108,7 @@ type rpc struct {
 
 func fakeMCP(t *testing.T, tools func(http.ResponseWriter, *http.Request, rpc)) *httptest.Server {
 	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/token" {
 			tools(w, r, rpc{})
 			return
@@ -135,6 +136,8 @@ func fakeMCP(t *testing.T, tools func(http.ResponseWriter, *http.Request, rpc)) 
 		}
 		tools(w, r, msg)
 	}))
+	t.Cleanup(s.Close)
+	return s
 }
 
 func TestListCombinesPagesAcrossEventStreamAndJSON(t *testing.T) {
@@ -152,7 +155,6 @@ func TestListCombinesPagesAcrossEventStreamAndJSON(t *testing.T) {
 			t.Error("wrong cursor")
 		}
 	})
-	defer s.Close()
 	w, _ := request(t, authorized(t, s), "list", "{}")
 	if w.Code != 200 || w.Body.String() != `{"tools":[{"name":"a","inputSchema":{}},{"name":"b","inputSchema":{}}]}` {
 		t.Fatalf("list %d %s", w.Code, w.Body)
@@ -167,7 +169,6 @@ func TestListRejectsCombinedResponseAboveEightMiB(t *testing.T) {
 		}
 		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"tools":[{"name":"a","description":"%s"}]%s}}`, msg.ID, strings.Repeat("a", 4<<20), next)
 	})
-	defer s.Close()
 	w, _ := request(t, authorized(t, s), "list", "{}")
 	if w.Code != 502 || w.Body.Len() != 0 {
 		t.Fatalf("returned %d with %d bytes", w.Code, w.Body.Len())
@@ -182,7 +183,6 @@ func TestCallForwardsOnlyToolParamsAndAuditsOnlyIdentity(t *testing.T) {
 		}
 		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":%s}`, msg.ID, result)
 	})
-	defer s.Close()
 	w, logs := request(t, authorized(t, s), "call", callBody)
 	if w.Code != 200 || w.Body.String() != result {
 		t.Fatalf("lost tool error: %d %s", w.Code, w.Body)
@@ -208,11 +208,9 @@ func TestCallReturnsBeforeSessionCleanup(t *testing.T) {
 	s := fakeMCP(t, func(w http.ResponseWriter, r *http.Request, msg rpc) {
 		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"content":[]}}`, msg.ID)
 	})
-	defer s.Close()
 	s.Client().Transport = slowDelete{s.Config.Handler}
 	synctest.Test(t, func(t *testing.T) {
 		u := authorized(t, s)
-		defer u.Wait()
 		start := time.Now()
 		w, _ := request(t, u, "call", callBody)
 		if w.Code != 200 || time.Since(start) != 0 {
@@ -225,7 +223,6 @@ func TestNullStructuredContentIsOmitted(t *testing.T) {
 	s := fakeMCP(t, func(w http.ResponseWriter, r *http.Request, msg rpc) {
 		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"content":[],"structuredContent":null}}`, msg.ID)
 	})
-	defer s.Close()
 	w, _ := request(t, authorized(t, s), "call", callBody)
 	if w.Code != 200 || w.Body.String() != `{"content":[]}` {
 		t.Fatalf("got %d %s", w.Code, w.Body)
@@ -246,7 +243,6 @@ func TestUnauthorizedRefreshesWithoutReplayingWriteOrLeakingFailure(t *testing.T
 		w.WriteHeader(401)
 		_, _ = io.WriteString(w, "private-failure")
 	})
-	defer s.Close()
 	u := authorized(t, s)
 	w, logs := request(t, u, "call", callBody)
 	if calls != 1 || w.Code != 502 || w.Body.Len() != 0 || strings.Contains(logs, "private-") || strings.Contains(logs, "secret") {
