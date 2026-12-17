@@ -212,6 +212,7 @@ func TestCallReturnsBeforeSessionCleanup(t *testing.T) {
 	s.Client().Transport = slowDelete{s.Config.Handler}
 	synctest.Test(t, func(t *testing.T) {
 		u := authorized(t, s)
+		defer u.Wait()
 		start := time.Now()
 		w, _ := request(t, u, "call", callBody)
 		if w.Code != 200 || time.Since(start) != 0 {

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -19,12 +20,15 @@ type credential struct {
 }
 
 type Upstream struct {
-	config  Server
-	client  *http.Client
-	file    string
-	aead    cipher.AEAD
-	binding []byte
+	config     Server
+	client     *http.Client
+	file       string
+	aead       cipher.AEAD
+	binding    []byte
+	background sync.WaitGroup
 }
+
+func (u *Upstream) Wait() { u.background.Wait() }
 
 func Open(cfg Server, dir string, key []byte, client *http.Client) (*Upstream, error) {
 	if len(key) != 32 {
@@ -42,7 +46,7 @@ func Open(cfg Server, dir string, key []byte, client *http.Client) (*Upstream, e
 	if err != nil {
 		return nil, err
 	}
-	return &Upstream{cfg, client, filepath.Join(dir, cfg.ID+".enc"), aead, binding}, nil
+	return &Upstream{config: cfg, client: client, file: filepath.Join(dir, cfg.ID+".enc"), aead: aead, binding: binding}, nil
 }
 
 func (u *Upstream) lock(ctx context.Context) (*os.File, error) {

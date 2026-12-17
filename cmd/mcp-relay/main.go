@@ -171,9 +171,10 @@ func serve(ctx context.Context, c config, servers map[string]*relay.Upstream) er
 	done := make(chan struct{})
 	go func() {
 		<-ctx.Done()
-		shutdown, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		_ = server.Shutdown(shutdown)
+		_ = server.Shutdown(context.Background())
+		for _, u := range servers {
+			u.Wait()
+		}
 		close(done)
 	}()
 	if err := server.ListenAndServeTLS(c.TLSCert, c.TLSKey); !errors.Is(err, http.ErrServerClosed) {

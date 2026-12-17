@@ -64,6 +64,9 @@ func (u *Upstream) grant(ctx context.Context, c oauthClient, fields url.Values) 
 		Refresh string `json:"refresh_token"`
 		Expires int64  `json:"expires_in"`
 	}
+	if u.config.Resource {
+		fields.Set("resource", u.config.URL)
+	}
 	start := time.Now()
 	if err := u.form(ctx, u.config.TokenURL, c, fields, &reply); err != nil {
 		return "", err
@@ -81,24 +84,53 @@ func (u *Upstream) grant(ctx context.Context, c oauthClient, fields url.Values) 
 	return next.Access, nil
 }
 
+type accessResult struct {
+	token string
+	err   error
+}
+
 func (u *Upstream) Access(ctx context.Context, rejected string) (string, error) {
+	result, err := u.startAccess(ctx, rejected)
+	if err != nil {
+		return "", err
+	}
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case r := <-result:
+		return r.token, r.err
+	}
+}
+
+func (u *Upstream) startAccess(ctx context.Context, rejected string) (<-chan accessResult, error) {
 	lock, err := u.lock(ctx)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	defer func() { _ = lock.Close() }()
 	c, err := u.load()
 	if err != nil {
-		return "", err
+		_ = lock.Close()
+		return nil, err
 	}
+	result := make(chan accessResult, 1)
 	if c.Access != rejected && time.Until(c.Expires) > time.Minute {
-		return c.Access, nil
+		_ = lock.Close()
+		result <- accessResult{token: c.Access}
+		return result, nil
 	}
-	client, err := u.registeredClient(c.ClientID)
-	if err != nil {
-		return "", err
-	}
-	return u.grant(ctx, client, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {c.Refresh}})
+	u.background.Go(func() {
+		defer func() { _ = lock.Close() }()
+		refresh, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		client, err := u.registeredClient(c.ClientID)
+		if err != nil {
+			result <- accessResult{err: err}
+			return
+		}
+		token, err := u.grant(refresh, client, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {c.Refresh}})
+		result <- accessResult{token, err}
+	})
+	return result, nil
 }
 
 func (u *Upstream) Revoke(ctx context.Context) error {

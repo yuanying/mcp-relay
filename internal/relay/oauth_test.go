@@ -51,6 +51,7 @@ func TestCancelledCallerDoesNotLoseRotatedGrant(t *testing.T) {
 	}
 	_, err = u.Access(ctx, "")
 	close(release)
+	u.Wait()
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("caller did not stop on cancellation: %v", err)
 	}

@@ -29,7 +29,7 @@ func (u *Upstream) tools(ctx context.Context, params *toolParams) ([]byte, error
 		return nil, err
 	}
 	s := session{upstream: u, token: token}
-	defer s.close(ctx)
+	defer s.close()
 	var init struct{ ProtocolVersion string }
 	if err := s.send(ctx, "initialize", map[string]any{
 		"protocolVersion": "2025-11-25",
@@ -57,6 +57,9 @@ func (u *Upstream) tools(ctx context.Context, params *toolParams) ([]byte, error
 	}
 	if err := s.send(ctx, "tools/call", params, &result); err != nil {
 		return nil, err
+	}
+	if bytes.Equal(result.Structured, []byte("null")) {
+		result.Structured = nil
 	}
 	if len(result.Content) == 0 || result.Content[0] != '[' || (len(result.Structured) > 0 && result.Structured[0] != '{') {
 		return nil, errProtocol
@@ -121,15 +124,17 @@ func (s *session) request(ctx context.Context, method string, body io.Reader) (*
 	return s.upstream.client.Do(req)
 }
 
-func (s *session) close(ctx context.Context) {
-	if s.id == "" || ctx.Err() != nil {
+func (s *session) close() {
+	if s.id == "" {
 		return
 	}
-	cleanup, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-	if res, err := s.request(cleanup, "DELETE", nil); err == nil {
-		_ = res.Body.Close()
-	}
+	s.upstream.background.Go(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if res, err := s.request(cleanup, "DELETE", nil); err == nil {
+			_ = res.Body.Close()
+		}
+	})
 }
 
 func (s *session) send(ctx context.Context, method string, params, out any) error {
@@ -149,7 +154,7 @@ func (s *session) send(ctx context.Context, method string, params, out any) erro
 	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode == 401 {
 		s.id = ""
-		_, _ = s.upstream.Access(ctx, s.token)
+		_, _ = s.upstream.startAccess(ctx, s.token)
 		return errors.New("MCP unauthorized")
 	}
 	if res.StatusCode/100 != 2 {

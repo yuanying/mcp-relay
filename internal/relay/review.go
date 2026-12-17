@@ -39,17 +39,23 @@ func (v Reviewer) Check(ctx context.Context, authorization string) int {
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(credential)))
 	var reply struct {
 		Status *struct {
-			Authenticated bool
+			Authenticated *bool
 			Audiences     []string
 			Error         string
 			User          struct{ Username string }
 		}
 	}
-	if err := exchange(v.Client, req, &reply); err != nil || reply.Status == nil || reply.Status.Error != "" {
+	if err := exchange(v.Client, req, &reply); err != nil || reply.Status == nil || reply.Status.Authenticated == nil {
 		return http.StatusServiceUnavailable
 	}
 	status := reply.Status
-	if !status.Authenticated || !slices.Contains(status.Audiences, v.Audience) {
+	if !*status.Authenticated {
+		return http.StatusUnauthorized
+	}
+	if status.Error != "" {
+		return http.StatusServiceUnavailable
+	}
+	if !slices.Contains(status.Audiences, v.Audience) {
 		return http.StatusUnauthorized
 	}
 	if status.User.Username != v.House {
