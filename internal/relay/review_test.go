@@ -19,7 +19,7 @@ func TestOnlyHouseTokenForRelayPassesReview(t *testing.T) {
 		{"house", `{"authenticated":true,"audiences":["relay"],"user":{"username":"system:serviceaccount:home:house"}}`, 200},
 		{"resident", `{"authenticated":true,"audiences":["relay"],"user":{"username":"system:serviceaccount:home:resident"}}`, 403},
 		{"api audience", `{"authenticated":true,"audiences":["api"],"user":{"username":"system:serviceaccount:home:house"}}`, 401},
-		{"invalid", `{"authenticated":false}`, 401},
+		{"invalid", `{"authenticated":false,"error":"invalid bearer token"}`, 401},
 		{"review unavailable", `{"error":"unavailable"}`, 503},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

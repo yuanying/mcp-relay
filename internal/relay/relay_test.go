@@ -192,6 +192,45 @@ func TestCallForwardsOnlyToolParamsAndAuditsOnlyIdentity(t *testing.T) {
 	}
 }
 
+type slowDelete struct{ http.Handler }
+
+func (d slowDelete) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method == "DELETE" {
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	}
+	w := httptest.NewRecorder()
+	d.ServeHTTP(w, r)
+	return w.Result(), nil
+}
+
+func TestCallReturnsBeforeSessionCleanup(t *testing.T) {
+	s := fakeMCP(t, func(w http.ResponseWriter, r *http.Request, msg rpc) {
+		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"content":[]}}`, msg.ID)
+	})
+	defer s.Close()
+	s.Client().Transport = slowDelete{s.Config.Handler}
+	synctest.Test(t, func(t *testing.T) {
+		u := authorized(t, s)
+		start := time.Now()
+		w, _ := request(t, u, "call", callBody)
+		if w.Code != 200 || time.Since(start) != 0 {
+			t.Fatalf("waited for cleanup: status %d after %s", w.Code, time.Since(start))
+		}
+	})
+}
+
+func TestNullStructuredContentIsOmitted(t *testing.T) {
+	s := fakeMCP(t, func(w http.ResponseWriter, r *http.Request, msg rpc) {
+		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"content":[],"structuredContent":null}}`, msg.ID)
+	})
+	defer s.Close()
+	w, _ := request(t, authorized(t, s), "call", callBody)
+	if w.Code != 200 || w.Body.String() != `{"content":[]}` {
+		t.Fatalf("got %d %s", w.Code, w.Body)
+	}
+}
+
 func TestUnauthorizedRefreshesWithoutReplayingWriteOrLeakingFailure(t *testing.T) {
 	calls := 0
 	s := fakeMCP(t, func(w http.ResponseWriter, r *http.Request, msg rpc) {
