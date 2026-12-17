@@ -241,9 +241,9 @@ func (s *session) decode(data []byte, out any) *upstreamFailure {
 	if response.JSONRPC != "2.0" {
 		return &upstreamFailure{reason: invalidResponse}
 	}
-	if response.Error != nil {
+	if len(response.Error) > 0 {
 		var detail struct{ Code *int }
-		if json.Unmarshal(response.Error, &detail) != nil {
+		if response.Error[0] != '{' || json.Unmarshal(response.Error, &detail) != nil {
 			return &upstreamFailure{reason: invalidResponse}
 		}
 		return &upstreamFailure{reason: rpcError, rpcCode: detail.Code}
@@ -270,7 +270,11 @@ func (s *session) event(r io.Reader, out any) *upstreamFailure {
 		if value, ok := bytes.CutPrefix(line, []byte("data:")); ok {
 			data.Write(value)
 			data.WriteByte('\n')
-		} else if len(line) == 0 && data.Len() > 0 {
+		} else if len(line) == 0 {
+			if len(bytes.TrimSpace(data.Bytes())) == 0 {
+				data.Reset()
+				continue
+			}
 			var msg struct {
 				Method string
 				ID     json.RawMessage

@@ -249,6 +249,8 @@ func TestListLogsFailureWithoutUpstreamBodyOrHeaders(t *testing.T) {
 		{"id mismatch", 200, "application/json", `{"jsonrpc":"2.0","id":99,"result":{"tools":[]}}`, "id_mismatch", ""},
 		{"a later id does not repair a string id", 200, "application/json", `{"jsonrpc":"2.0","id":"private-id","id":2,"result":{"tools":[]}}`, "id_mismatch", ""},
 		{"invalid JSON", 200, "application/json", `{"private-body":`, "invalid_json", ""},
+		{"null error is not an RPC error", 200, "application/json", `{"jsonrpc":"2.0","id":2,"result":{"tools":[]},"error":null}`, "invalid_response", ""},
+		{"empty reconnect event without a result", 200, "text/event-stream", "id: 1\ndata:\n\n", "missing_response", ""},
 		{"notification is not a request", 200, "text/event-stream", `data: {"jsonrpc":"2.0","method":"notifications/private-progress"}` + "\n\n", "missing_response", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -277,25 +279,34 @@ func TestListLogsTransportFailureForTruncatedStream(t *testing.T) {
 	checkFailure(t, w, logs, "transport")
 }
 
-type slowDelete struct{ http.Handler }
+type deadlineTransport struct{ http.Handler }
 
-func (d slowDelete) RoundTrip(r *http.Request) (*http.Response, error) {
+func (d deadlineTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if r.Method == "DELETE" {
 		<-r.Context().Done()
 		return nil, r.Context().Err()
 	}
 	w := httptest.NewRecorder()
 	d.ServeHTTP(w, r)
-	return w.Result(), nil
+	res := w.Result()
+	if res.Header.Get("Content-Type") == "text/event-stream" {
+		reader, writer := io.Pipe()
+		res.Body = reader
+		go func() {
+			_, _ = w.Body.WriteTo(writer)
+			<-r.Context().Done()
+			_ = writer.CloseWithError(r.Context().Err())
+		}()
+	}
+	return res, nil
 }
 
 func TestTimeoutWaitingForServerRequestLogsMethodAndReturns504(t *testing.T) {
 	s := fakeMCP(t, func(w http.ResponseWriter, r *http.Request, msg rpc) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, `data: {"jsonrpc":"2.0","id":1,"method":"elicitation/create"}`+"\n\n")
-		<-r.Context().Done()
 	})
-	s.Client().Transport = slowDelete{s.Config.Handler}
+	s.Client().Transport = deadlineTransport{s.Config.Handler}
 	synctest.Test(t, func(t *testing.T) {
 		w, logs := request(t, authorized(t, s), "call", callBody)
 		if w.Code != 504 || w.Body.Len() != 0 || !strings.Contains(logs, `"reason":"timeout"`) || !strings.Contains(logs, `"method":"elicitation/create"`) {
@@ -308,7 +319,7 @@ func TestCallReturnsBeforeSessionCleanup(t *testing.T) {
 	s := fakeMCP(t, func(w http.ResponseWriter, r *http.Request, msg rpc) {
 		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"content":[]}}`, msg.ID)
 	})
-	s.Client().Transport = slowDelete{s.Config.Handler}
+	s.Client().Transport = deadlineTransport{s.Config.Handler}
 	synctest.Test(t, func(t *testing.T) {
 		u := authorized(t, s)
 		start := time.Now()
