@@ -169,10 +169,8 @@ func TestListRejectsCombinedResponseAboveEightMiB(t *testing.T) {
 		}
 		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"tools":[{"name":"a","description":"%s"}]%s}}`, msg.ID, strings.Repeat("a", 4<<20), next)
 	})
-	w, _ := request(t, authorized(t, s), "list", "{}")
-	if w.Code != 502 || w.Body.Len() != 0 {
-		t.Fatalf("returned %d with %d bytes", w.Code, w.Body.Len())
-	}
+	w, logs := request(t, authorized(t, s), "list", "{}")
+	checkFailure(t, w, logs, "too_large")
 }
 
 func TestCallForwardsOnlyToolParamsAndAuditsOnlyIdentity(t *testing.T) {
@@ -192,23 +190,136 @@ func TestCallForwardsOnlyToolParamsAndAuditsOnlyIdentity(t *testing.T) {
 	}
 }
 
-type slowDelete struct{ http.Handler }
+func checkFailure(t *testing.T, w *httptest.ResponseRecorder, logs, reason string) map[string]any {
+	t.Helper()
+	if w.Code != 502 || w.Body.Len() != 0 {
+		t.Fatalf("returned %d with %d bytes", w.Code, w.Body.Len())
+	}
+	var record map[string]any
+	if json.Unmarshal([]byte(logs), &record) != nil || record["reason"] != reason || strings.Contains(logs, "private-") || strings.Contains(logs, "secret") {
+		t.Fatalf("want %s without private data, got %s", reason, logs)
+	}
+	return record
+}
 
-func (d slowDelete) RoundTrip(r *http.Request) (*http.Response, error) {
+func TestCallLogsOnlyNumericRPCErrorCode(t *testing.T) {
+	s := fakeMCP(t, func(w http.ResponseWriter, r *http.Request, msg rpc) {
+		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"error":{"code":-32602,"message":"private-message","data":{"token":"secret"}}}`, msg.ID)
+	})
+	w, logs := request(t, authorized(t, s), "call", callBody)
+	if checkFailure(t, w, logs, "rpc_error")["rpc_code"] != -32602.0 {
+		t.Fatalf("missing numeric code: %s", logs)
+	}
+}
+
+func TestCallLogsServerMethodWhenStreamEndsWithoutResult(t *testing.T) {
+	s := fakeMCP(t, func(w http.ResponseWriter, r *http.Request, msg rpc) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, `data: {"jsonrpc":"2.0","id":"private-id","method":"elicitation/create","params":{"message":"private-prompt"}}`+"\n\n")
+		_, _ = io.WriteString(w, `data: {"jsonrpc":"2.0","method":"notifications/progress"}`+"\n\n")
+	})
+	w, logs := request(t, authorized(t, s), "call", callBody)
+	if checkFailure(t, w, logs, "server_request")["method"] != "elicitation/create" {
+		t.Fatalf("missing server method: %s", logs)
+	}
+}
+
+func TestCallAcceptsResultAfterServerRequest(t *testing.T) {
+	s := fakeMCP(t, func(w http.ResponseWriter, r *http.Request, msg rpc) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, `data: {"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n\n")
+		_, _ = fmt.Fprintf(w, `data: {"jsonrpc":"2.0","id":%d,"result":{"content":[]}}`+"\n\n", msg.ID)
+	})
+	w, logs := request(t, authorized(t, s), "call", callBody)
+	if w.Code != 200 || w.Body.String() != `{"content":[]}` || strings.Contains(logs, `"reason"`) || strings.Contains(logs, "ping") {
+		t.Fatalf("status %d log %s", w.Code, logs)
+	}
+}
+
+func TestListLogsFailureWithoutUpstreamBodyOrHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		name                        string
+		status                      int
+		media, body, reason, detail string
+	}{
+		{"HTTP status", 429, "text/plain", "private-body", "http_status", `"upstream_status":429`},
+		{"media type without parameters", 200, "text/html; boundary=private-boundary", "private-body", "content_type", `"media_type":"text/html"`},
+		{"invalid media type", 200, "private-header", "private-body", "content_type", ""},
+		{"invalid method name", 200, "text/event-stream", `data: {"jsonrpc":"2.0","id":1,"method":"Bearer private-token"}` + "\n\n", "server_request", ""},
+		{"id mismatch", 200, "application/json", `{"jsonrpc":"2.0","id":99,"result":{"tools":[]}}`, "id_mismatch", ""},
+		{"a later id does not repair a string id", 200, "application/json", `{"jsonrpc":"2.0","id":"private-id","id":2,"result":{"tools":[]}}`, "id_mismatch", ""},
+		{"invalid JSON", 200, "application/json", `{"private-body":`, "invalid_json", ""},
+		{"null error is not an RPC error", 200, "application/json", `{"jsonrpc":"2.0","id":2,"result":{"tools":[]},"error":null}`, "invalid_response", ""},
+		{"empty reconnect event without a result", 200, "text/event-stream", "id: 1\ndata:\n\n", "missing_response", ""},
+		{"notification is not a request", 200, "text/event-stream", `data: {"jsonrpc":"2.0","method":"notifications/private-progress"}` + "\n\n", "missing_response", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := fakeMCP(t, func(w http.ResponseWriter, r *http.Request, msg rpc) {
+				w.Header().Set("Content-Type", tc.media)
+				w.Header().Set("Set-Cookie", "private-cookie")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			})
+			w, logs := request(t, authorized(t, s), "list", "{}")
+			checkFailure(t, w, logs, tc.reason)
+			if !strings.Contains(logs, tc.detail) {
+				t.Fatalf("missing %s: %s", tc.detail, logs)
+			}
+		})
+	}
+}
+
+func TestListLogsTransportFailureForTruncatedStream(t *testing.T) {
+	s := fakeMCP(t, func(w http.ResponseWriter, r *http.Request, msg rpc) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Content-Length", "100")
+		_, _ = io.WriteString(w, "data: private-partial")
+	})
+	w, logs := request(t, authorized(t, s), "list", "{}")
+	checkFailure(t, w, logs, "transport")
+}
+
+type deadlineTransport struct{ http.Handler }
+
+func (d deadlineTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if r.Method == "DELETE" {
 		<-r.Context().Done()
 		return nil, r.Context().Err()
 	}
 	w := httptest.NewRecorder()
 	d.ServeHTTP(w, r)
-	return w.Result(), nil
+	res := w.Result()
+	if res.Header.Get("Content-Type") == "text/event-stream" {
+		reader, writer := io.Pipe()
+		res.Body = reader
+		go func() {
+			_, _ = w.Body.WriteTo(writer)
+			<-r.Context().Done()
+			_ = writer.CloseWithError(r.Context().Err())
+		}()
+	}
+	return res, nil
+}
+
+func TestTimeoutWaitingForServerRequestLogsMethodAndReturns504(t *testing.T) {
+	s := fakeMCP(t, func(w http.ResponseWriter, r *http.Request, msg rpc) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, `data: {"jsonrpc":"2.0","id":1,"method":"elicitation/create"}`+"\n\n")
+	})
+	s.Client().Transport = deadlineTransport{s.Config.Handler}
+	synctest.Test(t, func(t *testing.T) {
+		w, logs := request(t, authorized(t, s), "call", callBody)
+		if w.Code != 504 || w.Body.Len() != 0 || !strings.Contains(logs, `"reason":"timeout"`) || !strings.Contains(logs, `"method":"elicitation/create"`) {
+			t.Fatalf("status %d body length %d log %s", w.Code, w.Body.Len(), logs)
+		}
+	})
 }
 
 func TestCallReturnsBeforeSessionCleanup(t *testing.T) {
 	s := fakeMCP(t, func(w http.ResponseWriter, r *http.Request, msg rpc) {
 		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"content":[]}}`, msg.ID)
 	})
-	s.Client().Transport = slowDelete{s.Config.Handler}
+	s.Client().Transport = deadlineTransport{s.Config.Handler}
 	synctest.Test(t, func(t *testing.T) {
 		u := authorized(t, s)
 		start := time.Now()
@@ -245,8 +356,11 @@ func TestUnauthorizedRefreshesWithoutReplayingWriteOrLeakingFailure(t *testing.T
 	})
 	u := authorized(t, s)
 	w, logs := request(t, u, "call", callBody)
-	if calls != 1 || w.Code != 502 || w.Body.Len() != 0 || strings.Contains(logs, "private-") || strings.Contains(logs, "secret") {
-		t.Fatalf("calls %d status %d logs %s", calls, w.Code, logs)
+	if calls != 1 {
+		t.Fatalf("upstream calls: %d", calls)
+	}
+	if checkFailure(t, w, logs, "unauthorized")["upstream_status"] != 401.0 {
+		t.Fatalf("missing upstream 401: %s", logs)
 	}
 	if got, err := u.Access(t.Context(), ""); err != nil || got != "fresh" {
 		t.Fatal("next request still unauthorized", err)

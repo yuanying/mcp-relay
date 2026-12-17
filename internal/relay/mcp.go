@@ -9,13 +9,50 @@ import (
 	"errors"
 	"io"
 	"mime"
+	"net"
 	"net/http"
+	"regexp"
+	"strings"
 	"time"
 )
 
 const maxEnvelope = maxResponse + (64 << 10)
 
-var errProtocol = errors.New("invalid MCP response")
+type failureReason string
+
+const (
+	accessFailure    failureReason = "access"
+	transportFailure failureReason = "transport"
+	timeoutFailure   failureReason = "timeout"
+	unauthorized     failureReason = "unauthorized"
+	httpStatus       failureReason = "http_status"
+	contentType      failureReason = "content_type"
+	tooLarge         failureReason = "too_large"
+	invalidJSON      failureReason = "invalid_json"
+	idMismatch       failureReason = "id_mismatch"
+	rpcError         failureReason = "rpc_error"
+	serverRequest    failureReason = "server_request"
+	missingResponse  failureReason = "missing_response"
+	invalidResponse  failureReason = "invalid_response"
+)
+
+type upstreamFailure struct {
+	reason    failureReason
+	status    int
+	mediaType string
+	rpcCode   *int
+	method    string
+}
+
+func failureFrom(err error, fallback failureReason) failureReason {
+	if errors.Is(err, errTooLarge) {
+		return tooLarge
+	}
+	if e, ok := errors.AsType[net.Error](err); ok && e.Timeout() {
+		return timeoutFailure
+	}
+	return fallback
+}
 
 type session struct {
 	upstream           *Upstream
@@ -23,10 +60,10 @@ type session struct {
 	seq                int
 }
 
-func (u *Upstream) tools(ctx context.Context, params *toolParams) ([]byte, error) {
+func (u *Upstream) tools(ctx context.Context, params *toolParams) ([]byte, *upstreamFailure) {
 	token, err := u.Access(ctx, "")
 	if err != nil {
-		return nil, err
+		return nil, &upstreamFailure{reason: failureFrom(err, accessFailure)}
 	}
 	s := session{upstream: u, token: token}
 	defer s.close()
@@ -42,7 +79,7 @@ func (u *Upstream) tools(ctx context.Context, params *toolParams) ([]byte, error
 	case "2025-11-25", "2025-06-18", "2025-03-26":
 		s.version = init.ProtocolVersion
 	default:
-		return nil, errProtocol
+		return nil, &upstreamFailure{reason: invalidResponse}
 	}
 	if err := s.send(ctx, "notifications/initialized", struct{}{}, nil); err != nil {
 		return nil, err
@@ -62,12 +99,16 @@ func (u *Upstream) tools(ctx context.Context, params *toolParams) ([]byte, error
 		result.Structured = nil
 	}
 	if len(result.Content) == 0 || result.Content[0] != '[' || (len(result.Structured) > 0 && result.Structured[0] != '{') {
-		return nil, errProtocol
+		return nil, &upstreamFailure{reason: invalidResponse}
 	}
-	return json.Marshal(result)
+	data, err := json.Marshal(result)
+	if err != nil {
+		return nil, &upstreamFailure{reason: invalidResponse}
+	}
+	return data, nil
 }
 
-func (s *session) list(ctx context.Context) ([]byte, error) {
+func (s *session) list(ctx context.Context) ([]byte, *upstreamFailure) {
 	var out bytes.Buffer
 	out.WriteString(`{"tools":[`)
 	params := map[string]string{}
@@ -81,14 +122,14 @@ func (s *session) list(ctx context.Context) ([]byte, error) {
 			return nil, err
 		}
 		if len(page.Tools) < 2 || page.Tools[0] != '[' {
-			return nil, errProtocol
+			return nil, &upstreamFailure{reason: invalidResponse}
 		}
 		if items := bytes.TrimSpace(page.Tools[1 : len(page.Tools)-1]); len(items) > 0 {
 			if out.Len() > len(`{"tools":[`) {
 				out.WriteByte(',')
 			}
 			if out.Len()+len(items)+2 > maxResponse {
-				return nil, errTooLarge
+				return nil, &upstreamFailure{reason: tooLarge}
 			}
 			out.Write(items)
 		}
@@ -98,7 +139,7 @@ func (s *session) list(ctx context.Context) ([]byte, error) {
 		}
 		cursor := sha256.Sum256([]byte(page.NextCursor))
 		if seen[cursor] {
-			return nil, errProtocol
+			return nil, &upstreamFailure{reason: invalidResponse}
 		}
 		seen[cursor] = true
 		params["cursor"] = page.NextCursor
@@ -137,7 +178,7 @@ func (s *session) close() {
 	})
 }
 
-func (s *session) send(ctx context.Context, method string, params, out any) error {
+func (s *session) send(ctx context.Context, method string, params, out any) *upstreamFailure {
 	message := map[string]any{"jsonrpc": "2.0", "method": method, "params": params}
 	if out != nil {
 		s.seq++
@@ -145,20 +186,20 @@ func (s *session) send(ctx context.Context, method string, params, out any) erro
 	}
 	data, err := json.Marshal(message)
 	if err != nil {
-		return err
+		return &upstreamFailure{reason: invalidJSON}
 	}
 	res, err := s.request(ctx, "POST", bytes.NewReader(data))
 	if err != nil {
-		return err
+		return &upstreamFailure{reason: failureFrom(err, transportFailure)}
 	}
 	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode == 401 {
 		s.id = ""
 		_, _ = s.upstream.startAccess(ctx, s.token)
-		return errors.New("MCP unauthorized")
+		return &upstreamFailure{reason: unauthorized, status: res.StatusCode}
 	}
 	if res.StatusCode/100 != 2 {
-		return errors.New("MCP request failed")
+		return &upstreamFailure{reason: httpStatus, status: res.StatusCode}
 	}
 	if out == nil {
 		return nil
@@ -170,45 +211,98 @@ func (s *session) send(ctx context.Context, method string, params, out any) erro
 	switch media {
 	case "application/json":
 		data, err = readBounded(res.Body, maxEnvelope)
+		if err != nil {
+			return &upstreamFailure{reason: failureFrom(err, transportFailure)}
+		}
+		return s.decode(data, out)
 	case "text/event-stream":
-		data, err = event(io.LimitReader(res.Body, maxEnvelope))
+		return s.event(res.Body, out)
 	default:
-		return errProtocol
+		if !strings.Contains(media, "/") || len(media) > 255 {
+			media = ""
+		}
+		return &upstreamFailure{reason: contentType, mediaType: media}
 	}
-	if err != nil {
-		return err
-	}
+}
+
+func (s *session) decode(data []byte, out any) *upstreamFailure {
 	var response struct {
 		JSONRPC string
-		ID      int
+		ID      int `json:"id"`
 		Result  json.RawMessage
 		Error   json.RawMessage
 	}
-	if json.Unmarshal(data, &response) != nil || response.JSONRPC != "2.0" || response.ID != s.seq {
-		return errProtocol
+	if err := json.Unmarshal(data, &response); err != nil {
+		if e, ok := errors.AsType[*json.UnmarshalTypeError](err); ok && e.Field == "id" {
+			return &upstreamFailure{reason: idMismatch}
+		}
+		return &upstreamFailure{reason: invalidJSON}
 	}
-	if response.Error != nil || len(response.Result) == 0 || response.Result[0] != '{' {
-		return errProtocol
+	if response.JSONRPC != "2.0" {
+		return &upstreamFailure{reason: invalidResponse}
 	}
-	return json.Unmarshal(response.Result, out)
+	if len(response.Error) > 0 {
+		var detail struct{ Code *int }
+		if response.Error[0] != '{' || json.Unmarshal(response.Error, &detail) != nil {
+			return &upstreamFailure{reason: invalidResponse}
+		}
+		return &upstreamFailure{reason: rpcError, rpcCode: detail.Code}
+	}
+	if response.ID != s.seq {
+		return &upstreamFailure{reason: idMismatch}
+	}
+	if len(response.Result) == 0 || response.Result[0] != '{' || json.Unmarshal(response.Result, out) != nil {
+		return &upstreamFailure{reason: invalidResponse}
+	}
+	return nil
 }
 
-func event(r io.Reader) ([]byte, error) {
-	scanner := bufio.NewScanner(r)
+var methodName = regexp.MustCompile(`^[a-zA-Z0-9_.$-]+(/[a-zA-Z0-9_.$-]+)*$`)
+
+func (s *session) event(r io.Reader, out any) *upstreamFailure {
+	stream := &io.LimitedReader{R: r, N: maxEnvelope}
+	scanner := bufio.NewScanner(stream)
 	scanner.Buffer(nil, maxEnvelope)
+	failure := &upstreamFailure{reason: missingResponse}
 	var data bytes.Buffer
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		if value, ok := bytes.CutPrefix(line, []byte("data:")); ok {
 			data.Write(value)
 			data.WriteByte('\n')
-		} else if len(line) == 0 && data.Len() > 0 {
-			var msg struct{ Method string }
-			if json.Unmarshal(data.Bytes(), &msg) == nil && msg.Method == "" {
-				return data.Bytes(), nil
+		} else if len(line) == 0 {
+			if len(bytes.TrimSpace(data.Bytes())) == 0 {
+				data.Reset()
+				continue
+			}
+			var msg struct {
+				Method string
+				ID     json.RawMessage
+			}
+			switch {
+			case json.Unmarshal(data.Bytes(), &msg) != nil:
+				if failure.reason != serverRequest {
+					failure.reason = invalidJSON
+				}
+			case msg.Method == "":
+				result := s.decode(data.Bytes(), out)
+				if result != nil {
+					result.method = failure.method
+				}
+				return result
+			case msg.ID != nil && !bytes.Equal(msg.ID, []byte("null")):
+				failure.reason = serverRequest
+				if len(msg.Method) <= 128 && methodName.MatchString(msg.Method) {
+					failure.method = msg.Method
+				}
 			}
 			data.Reset()
 		}
 	}
-	return nil, errProtocol
+	if stream.N == 0 {
+		failure.reason = tooLarge
+	} else if err := scanner.Err(); err != nil {
+		failure.reason = failureFrom(err, transportFailure)
+	}
+	return failure
 }
