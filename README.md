@@ -1,2 +1,97 @@
 # mcp-relay
-Holds OAuth credentials for upstream MCP servers and relays tool calls from the kutara house
+
+kutara house から受けた道具の一覧取得と呼び出しを、オーナーの OAuth 資格で上流の MCP サーバーに取り次ぎます。
+在室と道具の許可は家が確かめます。中継は家以外の要求を断り、上流の鍵を家にも住人にも渡しません。
+
+**実際の Google と COROS への接続は、本番で本人と初めて確かめます。** テストはローカルの偽の TokenReview、OAuth、MCP サーバーを使います。
+
+## Pod を準備する
+
+1. [設定例](config.example.json) を複製し、`house` に家の ServiceAccount の完全な名前を指定します。
+   `audience` は中継専用にし、家の projected ServiceAccount token の audience と合わせます。
+   家には中継の HTTPS オリジンとその token のファイルだけを指定します。
+2. 中継専用の ServiceAccount を作ります。ClusterRole で `authentication.k8s.io` の `tokenreviews` に `create` だけを許し、ClusterRoleBinding で結びます。
+   中継は標準の ServiceAccount マウントの CA と token を使って `https://kubernetes.default.svc` に問い合わせます。Secret の読み書き権限は要りません。
+3. 設定を `/etc/mcp-relay/config.json` にマウントします。場所を変える場合は Pod の環境変数 `MCP_RELAY_CONFIG` を指定します。
+   家が信頼する証明書と秘密鍵を `tls_cert` と `tls_key` にマウントします。中継は HTTPS の 8443 番で待ちます。証明書や設定を変えたら Pod を作り直します。
+4. `key_file` に暗号学的乱数の **32 バイトのバイナリ**を別の Secret からマウントします。改行や Base64 の文字列を含めません。
+   `/data` に PVC をマウントし、UID 65532 が `data_dir` を作成できるようにします。
+   ファイルロック、同じディレクトリでの rename と fsync が使えるボリュームが必要です。鍵や PVC を失うと再ログインが必要です。
+5. 次節のクライアントを用意します。イメージ `ghcr.io/yuanying/mcp-relay:<tag>` を 1 Pod、更新方式 Recreate で動かします。
+   終了時は要求と進行中の token 更新を待つため、Pod の終了猶予は 45 秒以上を確保してください。
+   既定のコマンドは `/mcp-relay serve` です。ログイン前でも起動できます。Pod の exec と port-forward は管理者に限ってください。
+
+## 上流を準備する
+
+### Gmail と Google Calendar
+
+1. [Google Workspace の Personal mode](https://developers.google.com/workspace/guides/configure-mcp-servers#quick-setup) で、本人がサービスごとに別のプロジェクトを用意します。
+   [Google の取り消し](https://developers.google.com/identity/protocols/oauth2/web-server#tokenrevoke)は同じプロジェクトの全クライアントに及びます。ほかのアプリとも共有しないでください。
+2. それぞれの API と MCP サービスを有効にします。Desktop または Web の OAuth クライアントを作り、「このクライアントを AI 搭載エージェントに使用する」を選びます。
+   Web の場合は `http://127.0.0.1:43123/callback` をリダイレクト URI に登録します。
+3. クライアントごとに `client_id` と `client_secret` の文字列を直下に持つ JSON オブジェクトを Secret から `client_file` にマウントします。
+   ダウンロードした JSON に `installed` や `web` の階層があれば、その中の 2 項目だけを使います。値をリポジトリに入れないでください。
+
+設定例のスコープは [Google の一覧](https://developers.google.com/workspace/guides/configure-mcp-servers) に従います。
+[Gmail](https://developers.google.com/workspace/gmail/api/reference/mcp) は送信・転送・返信のない Self-mode です。フィルター用のスコープは要求しません。
+[Calendar](https://developers.google.com/workspace/calendar/api/guides/configure-mcp-server) はカレンダー一覧、空き時間、予定の読み書きを許します。書き込み先のカレンダーは限定しません。
+
+### COROS
+
+設定例は米国の実ホスト `mcpus.coros.com` を使います。アカウントの地域が違う場合は、その上流の全 URL を同じ地域にそろえます。
+`login` が戻り先を含めて公開クライアントを動的登録します。client secret や device code は不要です。
+
+## ログインと取り消し
+
+本人の端末で、同じ Pod に対して操作します。例の `relay` と `mcp-relay-0` を実際の namespace と Pod 名に置き換えます。
+
+1. 端末を 1 つ開き、次のコマンドを実行したままにします。
+
+   ```sh
+   kubectl -n relay port-forward --address 127.0.0.1 pod/mcp-relay-0 43123:43123
+   ```
+
+2. 別の端末で 1 件ずつ実行します。毎回、表示された `http://127.0.0.1:43123/login` を同じ端末のブラウザで開き、本人が認可します。
+   10 分以内に戻ると端末に `Login complete.` と出ます。コードや token の貼り付けは要りません。
+
+   ```sh
+   kubectl -n relay exec -it mcp-relay-0 -- /mcp-relay login gmail
+   kubectl -n relay exec -it mcp-relay-0 -- /mcp-relay login calendar
+   kubectl -n relay exec -it mcp-relay-0 -- /mcp-relay login coros
+   ```
+
+3. port-forward を Ctrl-C で止めます。再ログインも同じ手順です。Pod の再起動は不要です。
+
+取り消すには対象の ID を指定します。port-forward は不要です。
+
+```sh
+kubectl -n relay exec -it mcp-relay-0 -- /mcp-relay revoke gmail
+```
+
+上流で取り消しに成功してからローカルの組を削除します。失敗した場合は上流のアカウント設定でも認可を確認してください。
+再ログインだけでは古い認可の取り消しにはなりません。接続先やスコープを含む上流の設定を変える前に、古い設定のまま取り消してください。
+暗号文は上流の設定と結び付いているため、変更後には読み出せません。
+
+## 家からの要求
+
+[家から中継への要求](https://github.com/yuanying/penelope/blob/main/docs/house/mcp.md#家から中継への要求) に従い、`Authorization: Bearer` と JSON 本文を送ります。
+`id` は英小文字で始まる英小文字と数字の組です。上流へは要求ごとに Streamable HTTP で接続します。
+
+| POST | 本文 | 成功時の JSON |
+| --- | --- | --- |
+| `/v1/servers/<id>/tools/list` | `{}` | 全ページの `{"tools":[...]}` |
+| `/v1/servers/<id>/tools/call` | `{"resident_id":"fern","room_id":"workroom","name":"list_events","arguments":{}}` | `content` と、あれば `structuredContent`、`isError` |
+
+- token 不正は 401、別の主体は 403、審査不能は 503 です。不正な本文は 400、未登録の上流は 404、64 KiB 超の本文は 413 です。
+- 上流の認証・通信失敗と全ページ合計で 8 MiB 超の応答は 502、認証と全ページを含め 25 秒で 504 です。家は 30 秒待ちます。
+- access token の残りが 1 分以下なら送る前に更新します。上流の 401 では次の要求のために更新します。更新開始後は家が接続を切っても、独立した 15 秒の期限で新しい組を取得し、保存します。
+  書き込みの二重実行を避けるため、道具を自動で呼び直しません。
+- 道具自身の失敗は 200 の `isError: true` です。ログには HTTP の結果と、認証済みの呼び出しの住人・部屋・上流・道具を記録します。
+
+## 開発
+
+`make help` で一覧を表示します。`make test` は Go だけで動きます。`make lint` と `make vuln` は go.mod のツールを使います。
+`make build` で実行ファイル、`make image` でローカルのイメージを作れます。[設計判断](docs/adr/) も参照してください。
+
+`vX.Y.Z` タグで GitHub Release と GHCR に公開します。初回は手動のタグが必要です。
+月曜日の週次処理は、前のタグ以降の変更が Renovate のみでリリース対象に差分がある場合にパッチ版を出します。
