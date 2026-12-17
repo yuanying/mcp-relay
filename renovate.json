@@ -1,0 +1,12 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Use shared update groups and auto-merge tested patches. Keep go.mod tidy in CI and rewrite imports on major module updates.",
+  "extends": [
+    "github>yuanying/renovate-config",
+    "github>yuanying/renovate-config:automerge-patch"
+  ],
+  "postUpdateOptions": [
+    "gomodTidy",
+    "gomodUpdateImportPaths"
+  ]
+}
