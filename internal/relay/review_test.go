@@ -13,14 +13,19 @@ import (
 func TestOnlyHouseTokenForRelayPassesReview(t *testing.T) {
 	const house = "system:serviceaccount:home:house"
 	for _, tc := range []struct {
-		name, status string
-		want         int
+		name string
+		code int
+		body string
+		want int
 	}{
-		{"house", `{"authenticated":true,"audiences":["relay"],"user":{"username":"system:serviceaccount:home:house"}}`, 200},
-		{"resident", `{"authenticated":true,"audiences":["relay"],"user":{"username":"system:serviceaccount:home:resident"}}`, 403},
-		{"api audience", `{"authenticated":true,"audiences":["api"],"user":{"username":"system:serviceaccount:home:house"}}`, 401},
-		{"invalid", `{"authenticated":false,"error":"invalid bearer token"}`, 401},
-		{"review unavailable", `{"error":"unavailable"}`, 503},
+		{"house", 201, `{"status":{"authenticated":true,"audiences":["relay"],"user":{"username":"system:serviceaccount:home:house"}}}`, 200},
+		{"resident", 201, `{"status":{"authenticated":true,"audiences":["relay"],"user":{"username":"system:serviceaccount:home:resident"}}}`, 403},
+		{"api audience", 201, `{"status":{"authenticated":true,"audiences":["api"],"user":{"username":"system:serviceaccount:home:house"}}}`, 401},
+		{"unauthenticated", 201, `{"status":{"user":{}}}`, 401},
+		{"invalid bearer", 201, `{"status":{"user":{},"error":"invalid bearer token"}}`, 401},
+		{"contradictory review", 201, `{"status":{"authenticated":true,"error":"unavailable"}}`, 503},
+		{"missing status", 201, `{}`, 503},
+		{"API unavailable", 500, `{"status":{"user":{}}}`, 503},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -34,7 +39,8 @@ func TestOnlyHouseTokenForRelayPassesReview(t *testing.T) {
 					json.NewDecoder(r.Body).Decode(&review) != nil || review.Spec.Token != "house-token" || len(review.Spec.Audiences) != 1 || review.Spec.Audiences[0] != "relay" {
 					t.Error("wrong review request")
 				}
-				_, _ = fmt.Fprintf(w, `{"status":%s}`, tc.status)
+				w.WriteHeader(tc.code)
+				_, _ = fmt.Fprint(w, tc.body)
 			}))
 			defer api.Close()
 			file := t.TempDir() + "/token"
