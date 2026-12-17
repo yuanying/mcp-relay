@@ -93,9 +93,32 @@ func (h Handler) handle(ctx context.Context, r *http.Request, log *slog.Logger) 
 	} else if decoder.Decode(&struct{}{}) != nil {
 		return nil, 400, log
 	}
-	result, err := u.tools(ctx, params)
-	if err != nil || len(result) > maxResponse {
-		return nil, 502, log
+	result, failure := u.tools(ctx, params)
+	if len(result) > maxResponse {
+		failure = &upstreamFailure{reason: tooLarge}
+	}
+	if failure != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			failure.reason = timeoutFailure
+		}
+		return nil, 502, failure.withLog(log)
 	}
 	return result, 200, log
+}
+
+func (f *upstreamFailure) withLog(log *slog.Logger) *slog.Logger {
+	log = log.With("reason", f.reason)
+	if f.status != 0 {
+		log = log.With("upstream_status", f.status)
+	}
+	if f.mediaType != "" {
+		log = log.With("media_type", f.mediaType)
+	}
+	if f.rpcCode != nil {
+		log = log.With("rpc_code", *f.rpcCode)
+	}
+	if f.method != "" {
+		log = log.With("method", f.method)
+	}
+	return log
 }
