@@ -88,7 +88,7 @@ vuln: ## Report known vulnerabilities in the code paths the module calls.
 
 .PHONY: test
 test: ## Unit tests. Need nothing but the Go toolchain.
-	$(GO) test ./...
+	$(GO) test $(TEST_FLAGS) ./...
 
 ##@ Housekeeping
 

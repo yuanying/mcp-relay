@@ -32,7 +32,7 @@ jobs:
           go-version-file: go.mod
       - run: make fmt-check
       - run: make vet
-      - run: make test
+      - run: make test TEST_FLAGS=-race
 
   lint:
     name: lint
