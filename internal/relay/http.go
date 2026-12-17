@@ -9,10 +9,12 @@ import (
 
 func NoRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
+var errTooLarge = errors.New("body too large")
+
 func readBounded(r io.Reader, limit int64) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if int64(len(data)) > limit {
-		return nil, errors.New("response too large")
+		return nil, errTooLarge
 	}
 	return data, err
 }
