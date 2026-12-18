@@ -33,7 +33,6 @@ const (
 	idMismatch       failureReason = "id_mismatch"
 	rpcError         failureReason = "rpc_error"
 	serverRequest    failureReason = "server_request"
-	inputRequired    failureReason = "input_required"
 	missingResponse  failureReason = "missing_response"
 	invalidResponse  failureReason = "invalid_response"
 )
@@ -44,7 +43,6 @@ type upstreamFailure struct {
 	mediaType string
 	rpcCode   *int
 	method    string
-	probe     *probeDetails
 }
 
 func failureFrom(err error, fallback failureReason) failureReason {

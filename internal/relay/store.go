@@ -38,9 +38,7 @@ func Open(cfg OAuthConfig, dir string, key []byte, client *http.Client) (*OAuth,
 	if err != nil {
 		return nil, err
 	}
-	grantConfig := cfg
-	grantConfig.ElicitationProbe = false
-	binding, err := json.Marshal(grantConfig)
+	binding, err := json.Marshal(cfg)
 	if err != nil {
 		return nil, err
 	}

@@ -23,7 +23,6 @@ type OAuthConfig struct {
 	Scopes           []string `json:"scopes"`
 	OfflineConsent   bool     `json:"offline_consent,omitempty"`
 	Resource         bool     `json:"resource,omitempty"`
-	ElicitationProbe bool     `json:"elicitation_probe,omitempty"`
 }
 
 func (u *OAuth) tools(ctx context.Context, c *call) ([]byte, *upstreamFailure) {
@@ -38,9 +37,6 @@ func (u *OAuth) tools(ctx context.Context, c *call) ([]byte, *upstreamFailure) {
 			return nil
 		},
 		onUnauthorized: func(ctx context.Context) { _, _ = u.startAccess(ctx, token) },
-	}
-	if c != nil && u.config.ElicitationProbe {
-		return s.probeCall(ctx, &c.toolParams)
 	}
 	return s.tools(ctx, c)
 }

@@ -125,8 +125,5 @@ func (f *upstreamFailure) withLog(log *slog.Logger) *slog.Logger {
 	if f.method != "" {
 		log = log.With("method", f.method)
 	}
-	if p := f.probe; p != nil {
-		log = log.With("result_type", inputRequired, "input_keys", p.keys, "choices", p.choices, "has_request_state", p.hasState)
-	}
 	return log
 }
