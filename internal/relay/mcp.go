@@ -32,6 +32,7 @@ const (
 	idMismatch       failureReason = "id_mismatch"
 	rpcError         failureReason = "rpc_error"
 	serverRequest    failureReason = "server_request"
+	inputRequired    failureReason = "input_required"
 	missingResponse  failureReason = "missing_response"
 	invalidResponse  failureReason = "invalid_response"
 )
@@ -42,6 +43,7 @@ type upstreamFailure struct {
 	mediaType string
 	rpcCode   *int
 	method    string
+	probe     *probeDetails
 }
 
 func failureFrom(err error, fallback failureReason) failureReason {
@@ -66,6 +68,9 @@ func (u *Upstream) tools(ctx context.Context, params *toolParams) ([]byte, *upst
 		return nil, &upstreamFailure{reason: failureFrom(err, accessFailure)}
 	}
 	s := session{upstream: u, token: token}
+	if params != nil && u.config.ElicitationProbe {
+		return s.probeCall(ctx, params)
+	}
 	defer s.close()
 	var init struct{ ProtocolVersion string }
 	if err := s.send(ctx, "initialize", map[string]any{
@@ -87,14 +92,20 @@ func (u *Upstream) tools(ctx context.Context, params *toolParams) ([]byte, *upst
 	if params == nil {
 		return s.list(ctx)
 	}
-	var result struct {
-		Content    json.RawMessage `json:"content"`
-		Structured json.RawMessage `json:"structuredContent,omitempty"`
-		IsError    *bool           `json:"isError,omitempty"`
-	}
+	var result toolResult
 	if err := s.send(ctx, "tools/call", params, &result); err != nil {
 		return nil, err
 	}
+	return result.marshal()
+}
+
+type toolResult struct {
+	Content    json.RawMessage `json:"content"`
+	Structured json.RawMessage `json:"structuredContent,omitempty"`
+	IsError    *bool           `json:"isError,omitempty"`
+}
+
+func (result toolResult) marshal() ([]byte, *upstreamFailure) {
 	if bytes.Equal(result.Structured, []byte("null")) {
 		result.Structured = nil
 	}
