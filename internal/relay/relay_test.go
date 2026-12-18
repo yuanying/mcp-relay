@@ -54,7 +54,7 @@ func TestRejectedRequestsNeverReachMCP(t *testing.T) {
 		{"oversize", "test/tools/list", "{}" + strings.Repeat(" ", 65535), 200, 413},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := Handler{Servers: map[string]*Upstream{"test": u}, Check: func(context.Context, string) int { return tc.auth }, Log: slog.New(slog.DiscardHandler)}
+			h := Handler{Servers: map[string]Upstream{"test": u}, Check: func(context.Context, string) int { return tc.auth }, Log: slog.New(slog.DiscardHandler)}
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, httptest.NewRequest("POST", "/v1/servers/"+tc.path, strings.NewReader(tc.body)))
 			if w.Code != tc.want {
@@ -64,13 +64,13 @@ func TestRejectedRequestsNeverReachMCP(t *testing.T) {
 	}
 }
 
-func authorized(t *testing.T, s *httptest.Server) *Upstream {
+func authorized(t *testing.T, s *httptest.Server) *OAuth {
 	t.Helper()
 	dir := t.TempDir()
 	if err := os.WriteFile(dir+"/client", []byte(`{"client_id":"registered","client_secret":"client-secret"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	u, err := Open(Server{ID: "test", URL: s.URL + "/mcp", TokenURL: s.URL + "/token", ClientFile: dir + "/client"}, dir, make([]byte, 32), s.Client())
+	u, err := Open(OAuthConfig{ID: "test", URL: s.URL + "/mcp", TokenURL: s.URL + "/token", ClientFile: dir + "/client"}, dir, make([]byte, 32), s.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,10 +81,10 @@ func authorized(t *testing.T, s *httptest.Server) *Upstream {
 	return u
 }
 
-func request(t *testing.T, u *Upstream, op, body string) (*httptest.ResponseRecorder, string) {
+func request(t *testing.T, u Upstream, op, body string) (*httptest.ResponseRecorder, string) {
 	t.Helper()
 	var logs bytes.Buffer
-	h := Handler{Servers: map[string]*Upstream{"test": u}, Check: func(ctx context.Context, header string) int {
+	h := Handler{Servers: map[string]Upstream{"test": u}, Check: func(ctx context.Context, header string) int {
 		if header != "Bearer house-secret" {
 			return 401
 		}
@@ -174,9 +174,12 @@ func TestListRejectsCombinedResponseAboveEightMiB(t *testing.T) {
 	checkFailure(t, w, logs, "too_large")
 }
 
-func TestCallForwardsOnlyToolParamsAndAuditsOnlyIdentity(t *testing.T) {
+func TestOAuthCallForwardsOnlyToolParamsAndAuditsOnlyIdentity(t *testing.T) {
 	const result = `{"content":[{"type":"text","text":"private-result"}],"structuredContent":{"ok":false},"isError":true}`
 	s := fakeMCP(t, func(w http.ResponseWriter, r *http.Request, msg rpc) {
+		if r.Header.Values("Kutara-Resident") != nil || r.Header.Values("Kutara-Room") != nil {
+			t.Error("sent house identity to OAuth upstream")
+		}
 		if msg.Method != "tools/call" || string(msg.Params) != `{"name":"create","arguments":{"note":"private-note"}}` {
 			t.Errorf("wrong tool params %s", msg.Params)
 		}

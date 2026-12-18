@@ -17,8 +17,13 @@ const (
 	maxResponse = 8 << 20
 )
 
+type Upstream interface {
+	tools(context.Context, *call) ([]byte, *upstreamFailure)
+	Wait()
+}
+
 type Handler struct {
-	Servers map[string]*Upstream
+	Servers map[string]Upstream
 	Check   func(context.Context, string) int
 	Log     *slog.Logger
 }
@@ -82,14 +87,14 @@ func (h Handler) handle(ctx context.Context, r *http.Request, log *slog.Logger) 
 	}
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
-	var params *toolParams
+	var params *call
 	if op == "call" {
 		var c call
 		if decoder.Decode(&c) != nil || c.Resident == "" || c.Room == "" || c.Name == "" || len(c.Arguments) == 0 || c.Arguments[0] != '{' {
 			return nil, 400, log
 		}
 		log = log.With("resident_id", c.Resident, "room_id", c.Room, "tool", c.Name)
-		params = &c.toolParams
+		params = &c
 	} else if decoder.Decode(&struct{}{}) != nil {
 		return nil, 400, log
 	}

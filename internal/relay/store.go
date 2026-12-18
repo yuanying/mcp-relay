@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sync"
 	"syscall"
 	"time"
 )
@@ -19,18 +18,15 @@ type credential struct {
 	Expires                   time.Time
 }
 
-type Upstream struct {
-	config     Server
-	client     *http.Client
-	file       string
-	aead       cipher.AEAD
-	binding    []byte
-	background sync.WaitGroup
+type OAuth struct {
+	endpoint
+	config  OAuthConfig
+	file    string
+	aead    cipher.AEAD
+	binding []byte
 }
 
-func (u *Upstream) Wait() { u.background.Wait() }
-
-func Open(cfg Server, dir string, key []byte, client *http.Client) (*Upstream, error) {
+func Open(cfg OAuthConfig, dir string, key []byte, client *http.Client) (*OAuth, error) {
 	if len(key) != 32 {
 		return nil, errors.New("expected 32-byte encryption key")
 	}
@@ -48,10 +44,10 @@ func Open(cfg Server, dir string, key []byte, client *http.Client) (*Upstream, e
 	if err != nil {
 		return nil, err
 	}
-	return &Upstream{config: cfg, client: client, file: filepath.Join(dir, cfg.ID+".enc"), aead: aead, binding: binding}, nil
+	return &OAuth{config: cfg, endpoint: endpoint{url: cfg.URL, client: client}, file: filepath.Join(dir, cfg.ID+".enc"), aead: aead, binding: binding}, nil
 }
 
-func (u *Upstream) lock(ctx context.Context) (*os.File, error) {
+func (u *OAuth) lock(ctx context.Context) (*os.File, error) {
 	f, err := os.OpenFile(u.file+".lock", os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
@@ -76,7 +72,7 @@ func (u *Upstream) lock(ctx context.Context) (*os.File, error) {
 	}
 }
 
-func (u *Upstream) load() (credential, error) {
+func (u *OAuth) load() (credential, error) {
 	data, err := os.ReadFile(u.file)
 	if err != nil {
 		return credential{}, err
@@ -90,7 +86,7 @@ func (u *Upstream) load() (credential, error) {
 	return c, err
 }
 
-func (u *Upstream) save(c credential) error {
+func (u *OAuth) save(c credential) error {
 	data, err := json.Marshal(c)
 	if err != nil {
 		return err
@@ -118,7 +114,7 @@ func (u *Upstream) save(c credential) error {
 	return u.syncDir()
 }
 
-func (u *Upstream) syncDir() error {
+func (u *OAuth) syncDir() error {
 	dir, err := os.Open(filepath.Dir(u.file))
 	if err != nil {
 		return err

@@ -42,7 +42,7 @@ func TestCancelledCallerDoesNotLoseRotatedGrant(t *testing.T) {
 		}
 	}))
 	defer oauth.Close()
-	u, err := Open(Server{ID: "test", TokenURL: oauth.URL}, t.TempDir(), make([]byte, 32), oauth.Client())
+	u, err := Open(OAuthConfig{ID: "test", TokenURL: oauth.URL}, t.TempDir(), make([]byte, 32), oauth.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +81,7 @@ func TestRotatedRefreshSurvivesRestartAndMissingReplacement(t *testing.T) {
 	}))
 	defer oauth.Close()
 	dir := t.TempDir()
-	cfg := Server{ID: "test", TokenURL: oauth.URL, URL: resource, Resource: true}
+	cfg := OAuthConfig{ID: "test", TokenURL: oauth.URL, URL: resource, Resource: true}
 	key := make([]byte, 32)
 	u, err := Open(cfg, dir, key, oauth.Client())
 	if err != nil {
@@ -105,7 +105,7 @@ func TestRotatedRefreshSurvivesRestartAndMissingReplacement(t *testing.T) {
 func TestStoredGrantCannotBeReadWithoutKeyOrReusedAtAnotherURL(t *testing.T) {
 	dir := t.TempDir()
 	key := make([]byte, 32)
-	cfg := Server{ID: "calendar", URL: "https://example.com/mcp"}
+	cfg := OAuthConfig{ID: "calendar", URL: "https://example.com/mcp"}
 	u, err := Open(cfg, dir, key, http.DefaultClient)
 	if err != nil {
 		t.Fatal(err)
@@ -175,7 +175,7 @@ func TestDynamicLoginBindsCodeToLoopbackAndRevokeEndsAccess(t *testing.T) {
 		}
 	}))
 	defer provider.Close()
-	cfg := Server{ID: "test", URL: resource, Resource: true, RegistrationURL: provider.URL + "/register", AuthorizationURL: provider.URL + "/authorize", TokenURL: provider.URL + "/token", RevokeURL: provider.URL + "/revoke"}
+	cfg := OAuthConfig{ID: "test", URL: resource, Resource: true, RegistrationURL: provider.URL + "/register", AuthorizationURL: provider.URL + "/authorize", TokenURL: provider.URL + "/token", RevokeURL: provider.URL + "/revoke"}
 	u, err := Open(cfg, t.TempDir(), make([]byte, 32), provider.Client())
 	if err != nil {
 		t.Fatal(err)
