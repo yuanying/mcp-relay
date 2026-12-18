@@ -81,7 +81,7 @@ func (h Handler) handle(ctx context.Context, r *http.Request, log *slog.Logger) 
 		if !ok || oauth.config.Protocol != StatelessProtocol {
 			return nil, 404, log
 		}
-		data, status := oauth.approvalHTTP(r.WithContext(ctx), tail)
+		data, status := oauth.approvalHTTP(r.WithContext(ctx), tail, log)
 		return data, status, log.With("server", id, "operation", "approval")
 	}
 	op, found := strings.CutPrefix(path, "tools/")

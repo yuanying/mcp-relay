@@ -1,9 +1,12 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -58,15 +61,13 @@ func TestApprovalPersistsBefore202AndKeepsContinuationPrivate(t *testing.T) {
 		Source                               struct{ Kind, Name, Asker string }
 		Choices                              []string
 		Always                               struct{ Scope string }
-		Fields                               []struct{ Label, Value string }
 	}
 	if w.Code != 202 || json.Unmarshal(w.Body.Bytes(), &req) != nil || !regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$`).MatchString(req.ID) {
 		t.Fatalf("invalid pending approval: %d %s", w.Code, logs)
 	}
-	fields, _ := json.Marshal(req.Fields)
 	if req.Source.Kind != "house-tool" || req.Source.Name != "Google Calendar" || req.Source.Asker != "Google" || req.Expires.Sub(req.Requested) != 7*24*time.Hour ||
 		req.Title != "読書会" || !strings.Contains(req.Summary, "12月27日") || !strings.Contains(req.Effect, "予定を作成") || req.Question != "private-question?" || strings.Join(req.Choices, ",") != "once,always,deny" ||
-		req.Always.Scope == "" || !strings.Contains(string(fields), "lee@example.com") || !strings.Contains(string(fields), "sam@example.com") {
+		req.Always.Scope == "" {
 		t.Fatal("missing approval details")
 	}
 	if strings.Contains(w.Body.String(), "private-state") || strings.Contains(logs, "private-") || strings.Contains(logs, "example.com") {
@@ -87,6 +88,70 @@ func TestApprovalPersistsBefore202AndKeepsContinuationPrivate(t *testing.T) {
 	if got := approvalHTTP(t, fresh, req.ID, "", 200); got != `{"id":"`+req.ID+`","status":"pending"}` {
 		t.Fatalf("after restart: %s", got)
 	}
+}
+
+func TestApprovalShowsEveryAttendeeInTheParticipantsField(t *testing.T) {
+	u := statelessOAuth(t, "tools/call", func(statelessParams) string { return prompt })
+	w, _ := request(t, u, "call", eventCall)
+	var req struct {
+		Fields []struct{ Label, Value string }
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &req); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range req.Fields {
+		if field.Label == "参加者" && field.Value == "lee@example.com、sam@example.com" {
+			return
+		}
+	}
+	t.Fatal("expected both participants in plain text")
+}
+
+func TestApprovalAcceptsFormWithOmittedMode(t *testing.T) {
+	u := statelessOAuth(t, "tools/call", func(statelessParams) string { return strings.Replace(prompt, `"mode":"form",`, "", 1) })
+	ask(t, u)
+}
+
+func TestApprovalRejectsNonFormModes(t *testing.T) {
+	for _, mode := range []string{"url", "other", ""} {
+		u := statelessOAuth(t, "tools/call", func(statelessParams) string { return strings.Replace(prompt, `"mode":"form"`, `"mode":"`+mode+`"`, 1) })
+		w, logs := request(t, u, "call", eventCall)
+		checkFailure(t, w, logs, "input_required")
+	}
+}
+
+func TestResumeLogsTheRPCCodeButNotTheAnswerOrPrivateData(t *testing.T) {
+	u := statelessResponse(t, "tools/call", func(w http.ResponseWriter, id int, p statelessParams) {
+		if p.RequestState == "" {
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":%s}`, id, prompt)
+			return
+		}
+		w.WriteHeader(400)
+		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"error":{"code":-32020,"message":"private-error"}}`, id)
+	})
+	id := ask(t, u)
+	var logs bytes.Buffer
+	h := Handler{Servers: map[string]Upstream{"test": u}, Log: slog.New(slog.NewJSONHandler(&logs, nil)), Check: func(context.Context, string) int { return 200 }}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("POST", "/v1/servers/test/approvals/"+id+"/answer", strings.NewReader(`{"choice":"once"}`)))
+	u.Wait()
+	if strings.Count(logs.String(), `"operation":"resume"`) != 1 {
+		t.Fatal("expected one resume log")
+	}
+	for _, token := range []string{"private-", "secret", "example.com", "読書会", "once", "ALLOW_ONCE", "choice"} {
+		if strings.Contains(logs.String(), token) {
+			t.Fatal("logged private data")
+		}
+	}
+	for _, line := range bytes.Split(logs.Bytes(), []byte("\n")) {
+		var log map[string]any
+		if json.Unmarshal(line, &log) == nil && log["operation"] == "resume" &&
+			log["server"] == "test" && log["tool"] == "create_event" && log["status"] == "failed" &&
+			log["reason"] == "http_status" && log["upstream_status"] == float64(400) && log["rpc_code"] == float64(-32020) {
+			return
+		}
+	}
+	t.Fatal("missing resume diagnostics")
 }
 
 func TestApprovalCannotBroadenAudiencePermissionToAlways(t *testing.T) {
@@ -186,7 +251,7 @@ func TestApprovalRecoveryResumesAnAcceptedButUnsentCall(t *testing.T) {
 	}
 	u.Wait()
 	fresh := openFakeGoogle(t, u.config, dir, u.url)
-	fresh.RecoverApprovals()
+	fresh.RecoverApprovals(slog.New(slog.DiscardHandler))
 	fresh.Wait()
 	state := approvalHTTP(t, fresh, id, "", 200)
 	if sent.Load() != 1 || !strings.Contains(state, `"status":"failed"`) || !strings.Contains(state, `"result":{"content":[],"isError":true}`) {
@@ -250,10 +315,12 @@ func TestApprovalRejectsMissingDeny(t *testing.T) {
 }
 
 func TestApprovalAcceptsOnlyOneConcurrentAnswer(t *testing.T) {
+	var sent atomic.Int32
 	u := statelessOAuth(t, "tools/call", func(p statelessParams) string {
 		if p.RequestState == "" {
 			return prompt
 		}
+		sent.Add(1)
 		return `{"content":[]}`
 	})
 	id := ask(t, u)
@@ -268,6 +335,10 @@ func TestApprovalAcceptsOnlyOneConcurrentAnswer(t *testing.T) {
 		})
 	}
 	wg.Wait()
+	u.Wait()
+	if sent.Load() != 1 {
+		t.Fatalf("resumed %d times", sent.Load())
+	}
 	if a, b := <-codes, <-codes; min(a, b) != 202 || max(a, b) != 409 {
 		t.Fatalf("answers: %d %d", a, b)
 	}
@@ -339,12 +410,13 @@ func TestApprovalCrashDuringSendBecomesUnknownWithoutRetry(t *testing.T) {
 		<-release
 		return `{"content":[]}`
 	})
-	defer close(release)
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 	id := ask(t, u)
 	approvalHTTP(t, u, id+"/answer", `{"choice":"once"}`, 202)
 	select {
 	case <-started:
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("no continuation")
 	}
 	if !strings.Contains(approvalHTTP(t, u, id, "", 200), `"status":"running"`) {
@@ -355,7 +427,10 @@ func TestApprovalCrashDuringSendBecomesUnknownWithoutRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	fresh := openFakeGoogle(t, u.config, dir, u.url)
-	if !strings.Contains(approvalHTTP(t, fresh, id, "", 200), `"status":"unknown"`) || len(started) > 0 {
+	state := approvalHTTP(t, fresh, id, "", 200)
+	unblock()
+	fresh.Wait()
+	if !strings.Contains(state, `"status":"unknown"`) || len(started) > 0 {
 		t.Fatal("interrupted write not treated as unknown")
 	}
 }

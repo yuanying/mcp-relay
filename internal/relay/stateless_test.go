@@ -31,6 +31,13 @@ type statelessParams struct {
 
 func statelessOAuth(t *testing.T, method string, result func(statelessParams) string) *OAuth {
 	t.Helper()
+	return statelessResponse(t, method, func(w http.ResponseWriter, id int, p statelessParams) {
+		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":%s}`, id, result(p))
+	})
+}
+
+func statelessResponse(t *testing.T, method string, write func(http.ResponseWriter, int, statelessParams)) *OAuth {
+	t.Helper()
 	unsafeHeader := regexp.MustCompile(`[^\x20-\x7e\t]`)
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var msg struct {
@@ -68,7 +75,7 @@ func statelessOAuth(t *testing.T, method string, result func(statelessParams) st
 			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"error":{"code":-32020,"message":"HeaderMismatch"}}`, msg.ID)
 			return
 		}
-		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":%s}`, msg.ID, result(msg.Params))
+		write(w, msg.ID, msg.Params)
 	}))
 	t.Cleanup(s.Close)
 	cfg := OAuthConfig{ID: "test", URL: "https://calendarmcp.googleapis.com/mcp/v1"}

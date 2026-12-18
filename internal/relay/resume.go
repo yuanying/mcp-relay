@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
+	"log/slog"
 	"time"
 )
 
@@ -15,11 +16,20 @@ func (s *approvalState) finish(now time.Time, status, reason string) {
 	s.Reason = reason
 }
 
-func (u *OAuth) schedule(a approval) {
+func (u *OAuth) logResume(log *slog.Logger, a approval, failure *upstreamFailure) {
+	if failure != nil {
+		log = failure.withLog(log)
+	}
+	log.Info("relay", "server", u.config.ID, "operation", "resume", "tool", a.Call.Name, "status", a.State.Status)
+}
+
+func (u *OAuth) schedule(a approval, log *slog.Logger) {
 	id := a.State.ID
 	u.active[id] = true
 	u.background.Go(func() {
+		var failure *upstreamFailure
 		defer func() {
+			u.logResume(log, a, failure)
 			u.approvals.Lock()
 			delete(u.active, id)
 			u.approvals.Unlock()
@@ -28,6 +38,7 @@ func (u *OAuth) schedule(a approval) {
 		defer cancel()
 		access, err := u.access(ctx, "")
 		if err != nil || access.loginID == "" || access.loginID != a.LoginID {
+			failure = &upstreamFailure{reason: failureFrom(err, accessFailure)}
 			if a.State.Status != "denied" {
 				a.State.finish(u.now().UTC(), "failed", "元の認可を確認できないため実行しませんでした。")
 				_ = u.saveApproval(approval{State: a.State})
@@ -37,18 +48,19 @@ func (u *OAuth) schedule(a approval) {
 		params := rpcParams{toolParams: &a.Call, RequestState: a.RequestState, InputResponses: map[string]any{
 			"approval_choice": map[string]any{"action": "accept", "content": map[string]string{"approval_choice": googleChoice[a.State.Choice]}},
 		}}
-		s := u.session(access.token, nil)
+		s := u.session(access.token, log)
 		if a.State.Status == "denied" {
-			_ = s.send(ctx, "tools/call", params, &toolResult{})
+			failure = s.send(ctx, "tools/call", params, &toolResult{})
 			return
 		}
 		a.Started = true
 		if u.saveApproval(a) != nil {
+			failure = &upstreamFailure{reason: "storage"}
 			return
 		}
 		var result toolResult
-		failure := s.send(ctx, "tools/call", params, &result)
-		a.State.complete(u.now().UTC(), result, failure)
+		failure = s.send(ctx, "tools/call", params, &result)
+		failure = a.State.complete(u.now().UTC(), result, failure)
 		_ = u.saveApproval(approval{State: a.State})
 	})
 }
@@ -106,7 +118,7 @@ func houseContent(raw json.RawMessage) bool {
 	return true
 }
 
-func (s *approvalState) complete(now time.Time, result toolResult, failure *upstreamFailure) {
+func (s *approvalState) complete(now time.Time, result toolResult, failure *upstreamFailure) *upstreamFailure {
 	if failure == nil && !houseContent(result.Content) {
 		failure = &upstreamFailure{reason: invalidResponse}
 	}
@@ -122,7 +134,7 @@ func (s *approvalState) complete(now time.Time, result toolResult, failure *upst
 		default:
 			s.finish(now, "unknown", unknownReason)
 		}
-		return
+		return failure
 	}
 	if result.IsError != nil && *result.IsError {
 		s.finish(now, "failed", "道具が失敗を返しました。")
@@ -132,5 +144,7 @@ func (s *approvalState) complete(now time.Time, result toolResult, failure *upst
 	if data, err := json.Marshal(s); err != nil || len(data) > maxResponse {
 		s.Result = nil
 		s.finish(now, "unknown", "結果が大きすぎて保存できませんでした。書き込みが済んでいる可能性があります。")
+		return &upstreamFailure{reason: tooLarge}
 	}
+	return nil
 }

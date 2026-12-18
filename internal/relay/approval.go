@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,6 +20,7 @@ type approval struct {
 	RequestState string           `json:",omitempty"`
 	LoginID      string           `json:",omitempty"`
 	Started      bool             `json:",omitempty"`
+	Acked        time.Time        `json:"acked_at,omitzero"`
 	State        approvalState
 }
 
@@ -61,7 +63,7 @@ func (u *OAuth) loadApproval(id string) (approval, error) {
 	return a, err
 }
 
-func (u *OAuth) RecoverApprovals() {
+func (u *OAuth) RecoverApprovals(log *slog.Logger) {
 	if u.config.Protocol != StatelessProtocol {
 		return
 	}
@@ -74,14 +76,14 @@ func (u *OAuth) RecoverApprovals() {
 		if ok && uuid.MatchString(id) {
 			u.approvals.Lock()
 			if a, err := u.loadApproval(id); err == nil {
-				_ = u.reconcile(&a, u.now().UTC())
+				_ = u.reconcile(&a, u.now().UTC(), log)
 			}
 			u.approvals.Unlock()
 		}
 	}
 }
 
-func (u *OAuth) reconcile(a *approval, now time.Time) error {
+func (u *OAuth) reconcile(a *approval, now time.Time, log *slog.Logger) error {
 	id := a.State.ID
 	switch {
 	case a.State.Status == "pending" && !now.Before(a.Request.Expires):
@@ -90,14 +92,18 @@ func (u *OAuth) reconcile(a *approval, now time.Time) error {
 	case a.State.Status == "running" && !u.active[id]:
 		if a.Started {
 			a.State.finish(now, "unknown", unknownReason)
-			return u.saveApproval(approval{State: a.State})
+			if err := u.saveApproval(approval{State: a.State}); err != nil {
+				return err
+			}
+			u.logResume(log, *a, nil)
+			return nil
 		}
-		u.schedule(*a)
+		u.schedule(*a, log)
 	}
 	return nil
 }
 
-func (u *OAuth) approvalHTTP(r *http.Request, path string) ([]byte, int) {
+func (u *OAuth) approvalHTTP(r *http.Request, path string, log *slog.Logger) ([]byte, int) {
 	id, op, post := strings.Cut(path, "/")
 	if !uuid.MatchString(id) || post && op != "answer" && op != "ack" {
 		return nil, 404
@@ -140,7 +146,7 @@ func (u *OAuth) approvalHTTP(r *http.Request, path string) ([]byte, int) {
 		return nil, 404
 	}
 	now := u.now().UTC()
-	if err != nil || u.reconcile(&a, now) != nil {
+	if err != nil || u.reconcile(&a, now, log) != nil {
 		return nil, 503
 	}
 	switch op {
@@ -151,7 +157,7 @@ func (u *OAuth) approvalHTTP(r *http.Request, path string) ([]byte, int) {
 		if a.State.Finished.IsZero() {
 			return nil, 409
 		}
-		if u.saveApproval(approval{State: approvalState{ID: id, Status: "acked"}}) != nil {
+		if u.saveApproval(approval{State: approvalState{ID: id, Status: "acked"}, Acked: now}) != nil {
 			return nil, 503
 		}
 		return nil, 204
@@ -164,13 +170,15 @@ func (u *OAuth) approvalHTTP(r *http.Request, path string) ([]byte, int) {
 		}
 		a.State.approvalAnswer = approvalAnswer{Choice: answer.Choice, Answered: now}
 		a.State.Status = "running"
+		record := a
 		if answer.Choice == "deny" {
 			a.State.finish(now, "denied", "")
+			record = approval{State: a.State}
 		}
-		if u.saveApproval(a) != nil {
+		if u.saveApproval(record) != nil {
 			return nil, 503
 		}
-		u.schedule(a)
+		u.schedule(a, log)
 		data, _ := json.Marshal(a.State.approvalAnswer)
 		return data, 202
 	default:

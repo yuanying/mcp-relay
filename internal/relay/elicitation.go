@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -18,8 +19,8 @@ type googlePrompt struct {
 	Inputs       map[string]struct {
 		Method string `json:"method"`
 		Params struct {
-			Mode    string `json:"mode"`
-			Message string `json:"message"`
+			Mode    json.RawMessage `json:"mode"`
+			Message string          `json:"message"`
 			Schema  struct {
 				Type       string   `json:"type"`
 				Required   []string `json:"required"`
@@ -75,7 +76,11 @@ func (p googlePrompt) request(server string, call toolParams, now time.Time) *ap
 	if service == "" || strings.TrimSpace(call.Name) == "" || p.ResultType != "input_required" || strings.TrimSpace(p.RequestState) == "" || len(p.Inputs) != 1 {
 		return nil
 	}
-	if input.Method != "elicitation/create" || form.Mode != "form" ||
+	var mode string
+	if form.Mode != nil && (json.Unmarshal(form.Mode, &mode) != nil || mode != "form") {
+		return nil
+	}
+	if input.Method != "elicitation/create" ||
 		strings.TrimSpace(form.Message) == "" || schema.Type != "object" || !slices.Equal(schema.Required, []string{"approval_choice"}) ||
 		len(schema.Properties) != 1 || field.Type != "string" || strings.TrimSpace(field.Title) == "" ||
 		!slices.Contains(field.Enum, googleChoice["once"]) || !slices.Contains(field.Enum, googleChoice["deny"]) {
@@ -88,8 +93,8 @@ func (p googlePrompt) request(server string, call toolParams, now time.Time) *ap
 	r := &approvalRequest{
 		ID: approvalID(), Source: map[string]string{"kind": "house-tool", "name": service, "asker": "Google"},
 		Requested: now, Expires: now.Add(7 * 24 * time.Hour), Question: field.Title,
-		Title: call.Name, Summary: form.Message,
-		Fields:  []approvalField{{"Google", form.Message}},
+		Title:   call.Name,
+		Fields:  make([]approvalField, 0, len(args)+1),
 		Effect:  effect(service, call.Name),
 		Choices: []string{"once", "deny"}, Always: map[string]string{"unavailable": "Google は今回、この道具をいつも許す選択肢を示していません。"},
 	}
@@ -101,20 +106,79 @@ func (p googlePrompt) request(server string, call toolParams, now time.Time) *ap
 		if strings.TrimSpace(key) == "" {
 			return nil
 		}
-		value := string(args[key])
-		var str string
-		if json.Unmarshal(args[key], &str) == nil && strings.TrimSpace(str) != "" {
-			value = str
-			if key == "summary" || key == "subject" {
-				r.Title = str
-			}
+		field := argumentField(key, args[key])
+		if (key == "summary" || key == "subject") && field.Label != key {
+			r.Title = field.Value
 		}
-		r.Fields = append(r.Fields, approvalField{key, value})
+		r.Fields = append(r.Fields, field)
 	}
-	if first, rest, ok := strings.Cut(form.Message, "\n"); ok && strings.TrimSpace(rest) != "" && strings.Trim(strings.TrimSpace(first), "*") == r.Title {
-		r.Summary = strings.TrimSpace(rest)
+	preview := plainPreview(form.Message)
+	if first, rest, _ := strings.Cut(preview, "\n"); strings.TrimSpace(first) == r.Title {
+		preview = strings.TrimSpace(rest)
+	}
+	if preview != "" {
+		r.Summary = preview
+		r.Fields = append([]approvalField{{"Google", preview}}, r.Fields...)
+	} else {
+		r.Summary = r.Effect
 	}
 	return r
+}
+
+var previewMarkup = regexp.MustCompile("(?m)^#{1,6} +|\\*\\*([^*\\n]+)\\*\\*|`([^`\\n]+)`")
+
+func plainPreview(message string) string {
+	return strings.TrimSpace(previewMarkup.ReplaceAllString(message, "$1$2"))
+}
+
+var argumentLabels = map[string]string{
+	"summary": "件名", "subject": "件名", "calendarId": "カレンダー", "eventId": "予定 ID",
+	"start": "開始", "startTime": "開始", "end": "終了", "endTime": "終了", "timeZone": "タイムゾーン",
+	"location": "場所", "description": "説明", "body": "本文", "htmlBody": "本文（HTML）",
+	"draftId": "下書き ID", "messageId": "メール ID", "threadId": "スレッド ID",
+	"attendees": "参加者", "attendeeEmails": "参加者", "to": "宛先", "cc": "CC", "bcc": "BCC",
+}
+
+func argumentField(key string, raw json.RawMessage) approvalField {
+	fallback := approvalField{key, string(raw)}
+	label, known := argumentLabels[key]
+	if !known {
+		return fallback
+	}
+	switch key {
+	case "attendees", "attendeeEmails", "to", "cc", "bcc":
+		var addresses []string
+		if json.Unmarshal(raw, &addresses) != nil {
+			if key != "attendees" {
+				return fallback
+			}
+			addresses = nil
+			var attendees []struct {
+				Email string `json:"email"`
+			}
+			if jsonv2.Unmarshal(raw, &attendees, jsonv2.RejectUnknownMembers(true)) != nil {
+				return fallback
+			}
+			for _, person := range attendees {
+				addresses = append(addresses, person.Email)
+			}
+		}
+		if len(addresses) == 0 {
+			return fallback
+		}
+		for _, address := range addresses {
+			if strings.TrimSpace(address) == "" {
+				return fallback
+			}
+		}
+		return approvalField{label, strings.Join(addresses, "、")}
+	default:
+		var value string
+		if json.Unmarshal(raw, &value) != nil || strings.TrimSpace(value) == "" {
+			return fallback
+		}
+		return approvalField{label, value}
+	}
 }
 
 func effect(service, name string) string {
