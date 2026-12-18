@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
@@ -19,7 +20,7 @@ func NewInternal(url, tokenFile string, client *http.Client) Upstream {
 	return &internalService{endpoint: endpoint{url: url, client: client}, tokenFile: tokenFile}
 }
 
-func (u *internalService) tools(ctx context.Context, c *call) ([]byte, *upstreamFailure) {
+func (u *internalService) tools(ctx context.Context, c *call, _ *slog.Logger) ([]byte, *upstreamFailure) {
 	s := session{endpoint: &u.endpoint, authorize: func(req *http.Request, method string) error {
 		data, err := os.ReadFile(u.tokenFile)
 		token := strings.TrimSpace(string(data))

@@ -5,9 +5,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"mime"
 	"net"
 	"net/http"
@@ -16,6 +18,8 @@ import (
 	"sync"
 	"time"
 )
+
+const StatelessProtocol = "2026-07-28"
 
 const maxEnvelope = maxResponse + (64 << 10)
 
@@ -44,7 +48,6 @@ type upstreamFailure struct {
 	mediaType string
 	rpcCode   *int
 	method    string
-	probe     *probeDetails
 }
 
 func failureFrom(err error, fallback failureReason) failureReason {
@@ -70,6 +73,7 @@ func (e *endpoint) Wait() { e.background.Wait() }
 
 type session struct {
 	*endpoint
+	log            *slog.Logger
 	authorize      func(*http.Request, string) error
 	onUnauthorized func(context.Context)
 	id, version    string
@@ -77,32 +81,51 @@ type session struct {
 }
 
 func (s *session) tools(ctx context.Context, c *call) ([]byte, *upstreamFailure) {
-	defer s.close()
-	var init struct{ ProtocolVersion string }
-	if err := s.send(ctx, "initialize", map[string]any{
-		"protocolVersion": "2025-11-25",
-		"capabilities":    struct{}{},
-		"clientInfo":      map[string]string{"name": "mcp-relay", "version": "1"},
-	}, &init); err != nil {
-		return nil, err
-	}
-	switch init.ProtocolVersion {
-	case "2025-11-25", "2025-06-18", "2025-03-26":
-		s.version = init.ProtocolVersion
-	default:
-		return nil, &upstreamFailure{reason: invalidResponse}
-	}
-	if err := s.send(ctx, "notifications/initialized", struct{}{}, nil); err != nil {
-		return nil, err
+	if s.version != StatelessProtocol {
+		defer s.close()
+		if err := s.initialize(ctx); err != nil {
+			return nil, err
+		}
 	}
 	if c == nil {
 		return s.list(ctx)
 	}
 	var result toolResult
-	if err := s.send(ctx, "tools/call", &c.toolParams, &result); err != nil {
+	if err := s.send(ctx, "tools/call", rpcParams{toolParams: &c.toolParams}, &result); err != nil {
 		return nil, err
 	}
 	return result.marshal()
+}
+
+type rpcParams struct {
+	*toolParams
+	Cursor          string            `json:"cursor,omitempty"`
+	Meta            map[string]any    `json:"_meta,omitempty"`
+	ProtocolVersion string            `json:"protocolVersion,omitempty"`
+	Capabilities    *struct{}         `json:"capabilities,omitempty"`
+	ClientInfo      map[string]string `json:"clientInfo,omitempty"`
+}
+
+func clientInfo() map[string]string {
+	return map[string]string{"name": "mcp-relay", "version": "1"}
+}
+
+func (s *session) initialize(ctx context.Context) *upstreamFailure {
+	var init struct{ ProtocolVersion string }
+	if err := s.send(ctx, "initialize", rpcParams{
+		ProtocolVersion: "2025-11-25",
+		Capabilities:    &struct{}{},
+		ClientInfo:      clientInfo(),
+	}, &init); err != nil {
+		return err
+	}
+	switch init.ProtocolVersion {
+	case "2025-11-25", "2025-06-18", "2025-03-26":
+		s.version = init.ProtocolVersion
+	default:
+		return &upstreamFailure{reason: invalidResponse}
+	}
+	return s.send(ctx, "notifications/initialized", rpcParams{}, nil)
 }
 
 type toolResult struct {
@@ -128,7 +151,7 @@ func (result toolResult) marshal() ([]byte, *upstreamFailure) {
 func (s *session) list(ctx context.Context) ([]byte, *upstreamFailure) {
 	var out bytes.Buffer
 	out.WriteString(`{"tools":[`)
-	params := map[string]string{}
+	var params rpcParams
 	seen := map[[sha256.Size]byte]bool{}
 	for {
 		var page struct {
@@ -140,6 +163,9 @@ func (s *session) list(ctx context.Context) ([]byte, *upstreamFailure) {
 		}
 		if len(page.Tools) < 2 || page.Tools[0] != '[' {
 			return nil, &upstreamFailure{reason: invalidResponse}
+		}
+		if s.version == StatelessProtocol {
+			s.warnHeaderTools(page.Tools)
 		}
 		if items := bytes.TrimSpace(page.Tools[1 : len(page.Tools)-1]); len(items) > 0 {
 			if out.Len() > len(`{"tools":[`) {
@@ -159,16 +185,62 @@ func (s *session) list(ctx context.Context) ([]byte, *upstreamFailure) {
 			return nil, &upstreamFailure{reason: invalidResponse}
 		}
 		seen[cursor] = true
-		params["cursor"] = page.NextCursor
+		params.Cursor = page.NextCursor
 	}
 }
 
-func (s *session) request(ctx context.Context, method, rpcMethod string, body io.Reader) (*http.Response, error) {
+func hasHeaderAnnotation(schema map[string]any) bool {
+	if _, ok := schema["x-mcp-header"]; ok {
+		return true
+	}
+	properties, _ := schema["properties"].(map[string]any)
+	for _, property := range properties {
+		if child, ok := property.(map[string]any); ok && hasHeaderAnnotation(child) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *session) warnHeaderTools(data []byte) {
+	var tools []struct {
+		Name        string
+		InputSchema map[string]any
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if decoder.Decode(&tools) != nil {
+		return
+	}
+	for _, tool := range tools {
+		if hasHeaderAnnotation(tool.InputSchema) {
+			s.log.Warn("unsupported x-mcp-header", "tool", tool.Name)
+		}
+	}
+}
+
+type rpcRequest struct {
+	JSONRPC string    `json:"jsonrpc"`
+	ID      int       `json:"id,omitempty"`
+	Method  string    `json:"method"`
+	Params  rpcParams `json:"params"`
+}
+
+var unsafeName = regexp.MustCompile(`[^\x20-\x7e]|^ | $`)
+
+func nameHeader(name string) string {
+	if unsafeName.MatchString(name) || (strings.HasPrefix(name, "=?base64?") && strings.HasSuffix(name, "?=")) {
+		return "=?base64?" + base64.StdEncoding.EncodeToString([]byte(name)) + "?="
+	}
+	return name
+}
+
+func (s *session) request(ctx context.Context, method string, msg rpcRequest, body io.Reader) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, s.url, body)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.authorize(req, rpcMethod); err != nil {
+	if err := s.authorize(req, msg.Method); err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json, text/event-stream")
@@ -181,6 +253,12 @@ func (s *session) request(ctx context.Context, method, rpcMethod string, body io
 	if s.version != "" {
 		req.Header.Set("MCP-Protocol-Version", s.version)
 	}
+	if s.version == StatelessProtocol {
+		req.Header.Set("Mcp-Method", msg.Method)
+		if msg.Params.toolParams != nil {
+			req.Header.Set("Mcp-Name", nameHeader(msg.Params.Name))
+		}
+	}
 	return s.client.Do(req)
 }
 
@@ -191,17 +269,24 @@ func (s *session) close() {
 	s.background.Go(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
-		if res, err := s.request(cleanup, "DELETE", "", nil); err == nil {
+		if res, err := s.request(cleanup, "DELETE", rpcRequest{}, nil); err == nil {
 			_ = res.Body.Close()
 		}
 	})
 }
 
-func (s *session) send(ctx context.Context, method string, params, out any) *upstreamFailure {
-	message := map[string]any{"jsonrpc": "2.0", "method": method, "params": params}
+func (s *session) send(ctx context.Context, method string, params rpcParams, out any) *upstreamFailure {
+	if s.version == StatelessProtocol {
+		params.Meta = map[string]any{
+			"io.modelcontextprotocol/protocolVersion":    s.version,
+			"io.modelcontextprotocol/clientInfo":         clientInfo(),
+			"io.modelcontextprotocol/clientCapabilities": struct{}{},
+		}
+	}
+	message := rpcRequest{JSONRPC: "2.0", Method: method, Params: params}
 	if out != nil {
 		s.seq++
-		message["id"] = s.seq
+		message.ID = s.seq
 	}
 	data, err := json.Marshal(message)
 	if err != nil {
@@ -209,7 +294,7 @@ func (s *session) send(ctx context.Context, method string, params, out any) *ups
 	}
 	requestCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	res, err := s.request(requestCtx, "POST", method, bytes.NewReader(data))
+	res, err := s.request(requestCtx, "POST", message, bytes.NewReader(data))
 	if err != nil {
 		return &upstreamFailure{reason: failureFrom(err, transportFailure)}
 	}
@@ -286,6 +371,19 @@ func (s *session) decode(data []byte, out any) *upstreamFailure {
 	}
 	if response.ID != s.seq {
 		return &upstreamFailure{reason: idMismatch}
+	}
+	if s.version == StatelessProtocol {
+		var result struct{ ResultType string }
+		if json.Unmarshal(response.Result, &result) != nil {
+			return &upstreamFailure{reason: invalidResponse}
+		}
+		switch result.ResultType {
+		case "", "complete":
+		case string(inputRequired):
+			return &upstreamFailure{reason: inputRequired}
+		default:
+			return &upstreamFailure{reason: invalidResponse}
+		}
 	}
 	if len(response.Result) == 0 || response.Result[0] != '{' || json.Unmarshal(response.Result, out) != nil {
 		return &upstreamFailure{reason: invalidResponse}

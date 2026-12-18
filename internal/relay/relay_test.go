@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -128,6 +127,9 @@ func fakeMCP(t *testing.T, tools func(http.ResponseWriter, *http.Request, rpc)) 
 			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"1"}}}`, msg.ID)
 			return
 		}
+		if r.Header.Values("Mcp-Method") != nil || r.Header.Values("Mcp-Name") != nil {
+			t.Error("sent stateless headers on negotiated session")
+		}
 		if r.Header.Get("Mcp-Session-Id") != "session" || r.Header.Get("MCP-Protocol-Version") != "2025-06-18" {
 			t.Error("lost negotiated session")
 		}
@@ -214,79 +216,6 @@ func TestMissingServiceTokenFailsWithoutContactingUpstreamOrLoggingSecrets(t *te
 	u := NewInternal(s.URL, t.TempDir()+"/private-token", s.Client())
 	w, logs := request(t, u, "call", callBody)
 	checkFailure(t, w, logs, "access")
-}
-
-func TestProbeUsesExistingGrantToRequestFormOnceAndLogsOnlyApprovalIdentifiers(t *testing.T) {
-	calls := 0
-	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		var msg rpc
-		if r.Method != "POST" || r.Header.Get("MCP-Protocol-Version") != "2026-07-28" || r.Header.Get("Mcp-Session-Id") != "" ||
-			json.NewDecoder(r.Body).Decode(&msg) != nil || msg.Method != "tools/call" {
-			t.Error("expected a stateless tools/call")
-			w.WriteHeader(400)
-			return
-		}
-		var params struct {
-			Name      string
-			Arguments json.RawMessage
-			Meta      map[string]json.RawMessage `json:"_meta"`
-		}
-		if json.Unmarshal(msg.Params, &params) != nil || params.Name != "create" || string(params.Arguments) != `{"note":"private-note"}` ||
-			string(params.Meta["io.modelcontextprotocol/protocolVersion"]) != `"2026-07-28"` ||
-			string(params.Meta["io.modelcontextprotocol/clientInfo"]) != `{"name":"mcp-relay","version":"1"}` ||
-			string(params.Meta["io.modelcontextprotocol/clientCapabilities"]) != `{"elicitation":{"form":{}}}` {
-			t.Error("missing tool arguments or form capability")
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{
-			"resultType":"input_required","requestState":"private-state",
-			"inputRequests":{"approval_choice":{"method":"elicitation/create","params":{
-				"mode":"form","message":"private-prompt","requestedSchema":{"properties":{"approval_choice":{
-					"title":"private-title","enum":["ALLOW_ONCE","ALLOW_TOOL_ALWAYS","DENY_ONCE","private-value"],"enumNames":["private-label"]
-				}}}
-			}}}
-		}}`, msg.ID)
-	}))
-	defer s.Close()
-	cfg := authorized(t, s).config
-	if err := json.Unmarshal([]byte(`{"elicitation_probe":true}`), &cfg); err != nil {
-		t.Fatal(err)
-	}
-	u, err := Open(cfg, filepath.Dir(cfg.ClientFile), make([]byte, 32), s.Client())
-	if err != nil {
-		t.Fatal(err)
-	}
-	w, logs := request(t, u, "call", callBody)
-	u.Wait()
-	if calls != 1 {
-		t.Fatalf("expected one request without an answer, got %d", calls)
-	}
-	record := checkFailure(t, w, logs, "input_required")
-	if record["result_type"] != "input_required" || record["has_request_state"] != true ||
-		!strings.Contains(logs, `"input_keys":["approval_choice"]`) || !strings.Contains(logs, `"choices":["ALLOW_ONCE","ALLOW_TOOL_ALWAYS","DENY_ONCE"]`) {
-		t.Fatalf("missing approval details: %s", logs)
-	}
-}
-
-func TestProbeReturnsSuccessfulToolResultWithoutResultType(t *testing.T) {
-	const result = `{"content":[{"type":"text","text":"no events"}]}`
-	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var msg rpc
-		if json.NewDecoder(r.Body).Decode(&msg) != nil {
-			t.Error("bad JSON-RPC")
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":%s}`, msg.ID, result)
-	}))
-	defer s.Close()
-	u := authorized(t, s)
-	u.config.ElicitationProbe = true
-	w, _ := request(t, u, "call", `{"resident_id":"fern","room_id":"office","name":"list_events","arguments":{}}`)
-	if w.Code != 200 || w.Body.String() != result {
-		t.Fatalf("lost tool result: %d %s", w.Code, w.Body)
-	}
 }
 
 func TestCallLogsOnlyNumericRPCErrorCode(t *testing.T) {

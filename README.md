@@ -26,6 +26,20 @@ OAuth の上流にはオーナーの資格で、内部サービスには中継�
 
 上流ごとに `kind` を指定します。省略時は `oauth` です。OAuth の上流は HTTPS に限り、住人と部屋の ID を送りません。
 
+### OAuth の上流ごとに MCP の版を選ぶ
+
+[設定例](config.example.json)では `gmail` と `calendar` に `"protocol": "2026-07-28"` を指定します。
+中継はセッションを作らず、一覧の各ページと呼び出しに版・メソッド・クライアント情報を付けます。
+呼び出しでは道具名も HTTP ヘッダーと本文でそろえます。
+`protocol` を省くと、従来どおり `initialize` で `2025-11-25`、`2025-06-18`、`2025-03-26` のいずれかを選びます。
+未対応の版や、廃止した `elicitation_probe` があれば起動しません。
+
+`2026-07-28` では次の制限があります。
+
+- 中継は form elicitation への対応を伝えません。上流が `input_required` を返したら、ログに `reason` として記録し、家には 502 を返します。回答や再送はしません。
+- `inputSchema` に [`x-mcp-header` 注釈](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http#custom-headers-from-tool-parameters)がある道具には対応しません。
+  一覧には残し、警告には道具名だけを記録します。呼び出し時は引数を `Mcp-Param-*` に写さないため、上流が `-32020` で断ることがあります。
+
 ### 内部サービス（本棚）
 
 書斎に置く本棚の例です。中継の `servers` に次の項目を追加します。
@@ -51,7 +65,7 @@ OAuth の上流にはオーナーの資格で、内部サービスには中継�
    中継は道具の引数に ID を足しません。一覧取得や初期化には両ヘッダーを付けません。
 
 内部サービスは MCP `2025-11-25`、`2025-06-18`、`2025-03-26` のセッションに対応します。
-OAuth の設定欄や `elicitation_probe` があれば起動しません。`login` と `revoke` も受け付けません。
+OAuth の設定欄があれば起動しません。`login` と `revoke` も受け付けません。
 
 ### Gmail と Google Calendar
 
@@ -99,18 +113,8 @@ kubectl -n relay exec -it mcp-relay-0 -- /mcp-relay revoke gmail
 ```
 
 上流で取り消しに成功してからローカルの組を削除します。失敗した場合は上流のアカウント設定でも認可を確認してください。
-再ログインだけでは古い認可の取り消しにはなりません。接続先やスコープを含む上流の設定を変える前に、古い設定のまま取り消してください。
-暗号文は上流の設定と結び付いているため、変更後には読み出せません。次の診断の切り替えだけなら取り消しは不要です。
-
-## Google の承認要求を調べる
-
-対象の上流だけに `"elicitation_probe": true` を追加して Pod を作り直します。既定は無効です。
-有効な上流の `tools/call` だけが MCP `2026-07-28` で form elicitation への対応を伝えます。
-承認が不要なら通常どおり道具が実行されます。試すときは実行されてもよい内容を指定してください。
-
-承認が必要なら中継は答えも再送もせず、家に 502 を返します。ログの `result_type` が `input_required` のとき、
-`input_keys` は入力欄の識別子、`choices` は [Google の承認の選択肢](https://developers.google.com/workspace/guides/mcp-elicitation#approval-choices)のうち
-`approval_choice` に届いた既知の値、`has_request_state` は継続に使う値の有無です。診断後は設定を外して Pod を作り直します。
+再ログインだけでは古い認可の取り消しにはなりません。`protocol` だけを変える場合は取り消しも再ログインも不要です。
+それ以外の上流の設定を変える前に、古い設定のまま取り消してください。暗号文は接続先やスコープなどと結び付いているため、変更後には読み出せません。
 
 ## 家からの要求
 

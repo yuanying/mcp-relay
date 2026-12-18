@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -14,6 +15,7 @@ import (
 type OAuthConfig struct {
 	ID               string   `json:"id"`
 	URL              string   `json:"url"`
+	Protocol         string   `json:"protocol,omitempty"`
 	Issuer           string   `json:"issuer"`
 	AuthorizationURL string   `json:"authorization_url"`
 	TokenURL         string   `json:"token_url"`
@@ -23,24 +25,22 @@ type OAuthConfig struct {
 	Scopes           []string `json:"scopes"`
 	OfflineConsent   bool     `json:"offline_consent,omitempty"`
 	Resource         bool     `json:"resource,omitempty"`
-	ElicitationProbe bool     `json:"elicitation_probe,omitempty"`
 }
 
-func (u *OAuth) tools(ctx context.Context, c *call) ([]byte, *upstreamFailure) {
+func (u *OAuth) tools(ctx context.Context, c *call, log *slog.Logger) ([]byte, *upstreamFailure) {
 	token, err := u.Access(ctx, "")
 	if err != nil {
 		return nil, &upstreamFailure{reason: failureFrom(err, accessFailure)}
 	}
 	s := session{
 		endpoint: &u.endpoint,
+		version:  u.config.Protocol,
+		log:      log,
 		authorize: func(req *http.Request, _ string) error {
 			req.Header.Set("Authorization", "Bearer "+token)
 			return nil
 		},
 		onUnauthorized: func(ctx context.Context) { _, _ = u.startAccess(ctx, token) },
-	}
-	if c != nil && u.config.ElicitationProbe {
-		return s.probeCall(ctx, &c.toolParams)
 	}
 	return s.tools(ctx, c)
 }

@@ -117,6 +117,8 @@ func TestRejectMixedCredentialsUnsafeCAAndOAuthCommandsForInternalServices(t *te
 		name, scheme, fields, command, want string
 	}{
 		{"OAuth field on internal", "https", service + `,"scopes":[]`, "revoke", "invalid configuration"},
+		{"unsupported OAuth protocol", "https", provider + `,"protocol":"unknown"`, "revoke", "invalid configuration"},
+		{"removed probe on OAuth", "https", provider + `,"elicitation_probe":true`, "revoke", "invalid configuration"},
 		{"service token on OAuth", "https", provider + `,"token_file":"/run/bookshelf/token"`, "revoke", "invalid configuration"},
 		{"CA on HTTP", "http", service + `,"ca_file":"/etc/ca.crt"`, "revoke", "invalid configuration"},
 		{"missing CA", "https", service + fmt.Sprintf(`,"ca_file":%q`, dir+"/missing"), "revoke", "cannot load internal service CA"},

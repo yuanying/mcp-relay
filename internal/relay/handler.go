@@ -18,7 +18,7 @@ const (
 )
 
 type Upstream interface {
-	tools(context.Context, *call) ([]byte, *upstreamFailure)
+	tools(context.Context, *call, *slog.Logger) ([]byte, *upstreamFailure)
 	Wait()
 }
 
@@ -98,7 +98,7 @@ func (h Handler) handle(ctx context.Context, r *http.Request, log *slog.Logger) 
 	} else if decoder.Decode(&struct{}{}) != nil {
 		return nil, 400, log
 	}
-	result, failure := u.tools(ctx, params)
+	result, failure := u.tools(ctx, params, log)
 	if len(result) > maxResponse {
 		failure = &upstreamFailure{reason: tooLarge}
 	}
@@ -124,9 +124,6 @@ func (f *upstreamFailure) withLog(log *slog.Logger) *slog.Logger {
 	}
 	if f.method != "" {
 		log = log.With("method", f.method)
-	}
-	if p := f.probe; p != nil {
-		log = log.With("result_type", inputRequired, "input_keys", p.keys, "choices", p.choices, "has_request_state", p.hasState)
 	}
 	return log
 }
