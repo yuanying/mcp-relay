@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-func (u *Upstream) loginClient(ctx context.Context, redirect string) (oauthClient, error) {
+func (u *OAuth) loginClient(ctx context.Context, redirect string) (oauthClient, error) {
 	if u.config.RegistrationURL == "" {
 		return u.registeredClient("")
 	}
@@ -45,7 +45,7 @@ func (u *Upstream) loginClient(ctx context.Context, redirect string) (oauthClien
 	return c, nil
 }
 
-func (u *Upstream) Login(ctx context.Context, l net.Listener, output io.Writer) error {
+func (u *OAuth) Login(ctx context.Context, l net.Listener, output io.Writer) error {
 	defer func() { _ = l.Close() }()
 	host := l.Addr().String()
 	redirect := "http://" + host + "/callback"

@@ -13,12 +13,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
-	"path/filepath"
-	"regexp"
-	"strings"
 	"syscall"
 	"time"
 
@@ -26,52 +22,6 @@ import (
 )
 
 var version = "dev"
-
-type config struct {
-	Audience string         `json:"audience"`
-	House    string         `json:"house"`
-	TLSCert  string         `json:"tls_cert"`
-	TLSKey   string         `json:"tls_key"`
-	KeyFile  string         `json:"key_file"`
-	DataDir  string         `json:"data_dir"`
-	Servers  []relay.Server `json:"servers"`
-}
-
-func (c config) valid() bool {
-	house := regexp.MustCompile(`^system:serviceaccount:[a-z0-9-]+:[a-z0-9.-]+$`)
-	id := regexp.MustCompile(`^[a-z][a-z0-9]*$`)
-	if strings.TrimSpace(c.Audience) == "" || !house.MatchString(c.House) || len(c.Servers) == 0 {
-		return false
-	}
-	for _, file := range []string{c.TLSCert, c.TLSKey, c.DataDir, c.KeyFile} {
-		if !filepath.IsAbs(file) {
-			return false
-		}
-	}
-	seen := map[string]bool{}
-	for _, s := range c.Servers {
-		if !id.MatchString(s.ID) || seen[s.ID] || len(s.Scopes) == 0 {
-			return false
-		}
-		seen[s.ID] = true
-		urls := []string{s.URL, s.Issuer, s.AuthorizationURL, s.TokenURL, s.RevokeURL}
-		if s.RegistrationURL != "" {
-			if s.ClientFile != "" {
-				return false
-			}
-			urls = append(urls, s.RegistrationURL)
-		} else if !filepath.IsAbs(s.ClientFile) {
-			return false
-		}
-		for _, raw := range urls {
-			u, err := url.Parse(raw)
-			if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || strings.ContainsAny(raw, "?#") {
-				return false
-			}
-		}
-	}
-	return true
-}
 
 func main() {
 	log.SetOutput(io.Discard)
@@ -107,28 +57,20 @@ func run(ctx context.Context, args []string) error {
 	if decoder.Decode(&c) != nil || !c.valid() {
 		return errors.New("invalid configuration")
 	}
-	key, err := os.ReadFile(c.KeyFile)
+	servers, err := c.openServers()
 	if err != nil {
-		return errors.New("cannot read encryption key")
-	}
-	if os.MkdirAll(c.DataDir, 0700) != nil {
-		return errors.New("cannot create grant directory")
-	}
-	client := &http.Client{CheckRedirect: relay.NoRedirect}
-	servers := map[string]*relay.Upstream{}
-	for _, s := range c.Servers {
-		u, err := relay.Open(s, c.DataDir, key, client)
-		if err != nil {
-			return errors.New("cannot initialize encrypted storage")
-		}
-		servers[s.ID] = u
+		return err
 	}
 	if serving {
 		return serve(ctx, c, servers)
 	}
-	u := servers[args[1]]
-	if u == nil {
+	server := servers[args[1]]
+	if server == nil {
 		return errors.New("unknown server")
+	}
+	u, ok := server.(*relay.OAuth)
+	if !ok {
+		return errors.New("login and revoke require an OAuth server")
 	}
 	if args[0] == "login" {
 		login, cancel := context.WithTimeout(ctx, 10*time.Minute)
@@ -152,15 +94,23 @@ func run(ctx context.Context, args []string) error {
 	return nil
 }
 
-func serve(ctx context.Context, c config, servers map[string]*relay.Upstream) error {
-	const serviceAccount = "/var/run/secrets/kubernetes.io/serviceaccount/"
-	ca, err := os.ReadFile(serviceAccount + "ca.crt")
+func loadCA(path string) (*tls.Config, error) {
+	ca, err := os.ReadFile(path)
 	roots := x509.NewCertPool()
 	if err != nil || !roots.AppendCertsFromPEM(ca) {
+		return nil, errors.New("cannot load CA")
+	}
+	return &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}, nil
+}
+
+func serve(ctx context.Context, c config, servers map[string]relay.Upstream) error {
+	const serviceAccount = "/var/run/secrets/kubernetes.io/serviceaccount/"
+	tlsConfig, err := loadCA(serviceAccount + "ca.crt")
+	if err != nil {
 		return errors.New("cannot load Kubernetes CA")
 	}
 	reviewer := relay.Reviewer{
-		Client: &http.Client{CheckRedirect: relay.NoRedirect, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}}},
+		Client: &http.Client{CheckRedirect: relay.NoRedirect, Transport: &http.Transport{TLSClientConfig: tlsConfig}},
 		API:    "https://kubernetes.default.svc", TokenFile: serviceAccount + "token", Audience: c.Audience, House: c.House,
 	}
 	server := http.Server{

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -47,6 +48,9 @@ type upstreamFailure struct {
 }
 
 func failureFrom(err error, fallback failureReason) failureReason {
+	if errors.Is(err, errServiceToken) {
+		return accessFailure
+	}
 	if errors.Is(err, errTooLarge) {
 		return tooLarge
 	}
@@ -56,21 +60,23 @@ func failureFrom(err error, fallback failureReason) failureReason {
 	return fallback
 }
 
-type session struct {
-	upstream           *Upstream
-	token, id, version string
-	seq                int
+type endpoint struct {
+	url        string
+	client     *http.Client
+	background sync.WaitGroup
 }
 
-func (u *Upstream) tools(ctx context.Context, params *toolParams) ([]byte, *upstreamFailure) {
-	token, err := u.Access(ctx, "")
-	if err != nil {
-		return nil, &upstreamFailure{reason: failureFrom(err, accessFailure)}
-	}
-	s := session{upstream: u, token: token}
-	if params != nil && u.config.ElicitationProbe {
-		return s.probeCall(ctx, params)
-	}
+func (e *endpoint) Wait() { e.background.Wait() }
+
+type session struct {
+	*endpoint
+	authorize      func(*http.Request, string) error
+	onUnauthorized func(context.Context)
+	id, version    string
+	seq            int
+}
+
+func (s *session) tools(ctx context.Context, c *call) ([]byte, *upstreamFailure) {
 	defer s.close()
 	var init struct{ ProtocolVersion string }
 	if err := s.send(ctx, "initialize", map[string]any{
@@ -89,11 +95,11 @@ func (u *Upstream) tools(ctx context.Context, params *toolParams) ([]byte, *upst
 	if err := s.send(ctx, "notifications/initialized", struct{}{}, nil); err != nil {
 		return nil, err
 	}
-	if params == nil {
+	if c == nil {
 		return s.list(ctx)
 	}
 	var result toolResult
-	if err := s.send(ctx, "tools/call", params, &result); err != nil {
+	if err := s.send(ctx, "tools/call", &c.toolParams, &result); err != nil {
 		return nil, err
 	}
 	return result.marshal()
@@ -157,12 +163,14 @@ func (s *session) list(ctx context.Context) ([]byte, *upstreamFailure) {
 	}
 }
 
-func (s *session) request(ctx context.Context, method string, body io.Reader) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, method, s.upstream.config.URL, body)
+func (s *session) request(ctx context.Context, method, rpcMethod string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, s.url, body)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+s.token)
+	if err := s.authorize(req, rpcMethod); err != nil {
+		return nil, err
+	}
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -173,17 +181,17 @@ func (s *session) request(ctx context.Context, method string, body io.Reader) (*
 	if s.version != "" {
 		req.Header.Set("MCP-Protocol-Version", s.version)
 	}
-	return s.upstream.client.Do(req)
+	return s.client.Do(req)
 }
 
 func (s *session) close() {
 	if s.id == "" {
 		return
 	}
-	s.upstream.background.Go(func() {
+	s.background.Go(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
-		if res, err := s.request(cleanup, "DELETE", nil); err == nil {
+		if res, err := s.request(cleanup, "DELETE", "", nil); err == nil {
 			_ = res.Body.Close()
 		}
 	})
@@ -201,14 +209,16 @@ func (s *session) send(ctx context.Context, method string, params, out any) *ups
 	}
 	requestCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	res, err := s.request(requestCtx, "POST", bytes.NewReader(data))
+	res, err := s.request(requestCtx, "POST", method, bytes.NewReader(data))
 	if err != nil {
 		return &upstreamFailure{reason: failureFrom(err, transportFailure)}
 	}
 	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode == 401 {
 		s.id = ""
-		_, _ = s.upstream.startAccess(ctx, s.token)
+		if s.onUnauthorized != nil {
+			s.onUnauthorized(ctx)
+		}
 		return &upstreamFailure{reason: unauthorized, status: res.StatusCode}
 	}
 	if res.StatusCode/100 != 2 {

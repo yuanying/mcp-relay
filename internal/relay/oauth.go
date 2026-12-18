@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-type Server struct {
+type OAuthConfig struct {
 	ID               string   `json:"id"`
 	URL              string   `json:"url"`
 	Issuer           string   `json:"issuer"`
@@ -26,12 +26,31 @@ type Server struct {
 	ElicitationProbe bool     `json:"elicitation_probe,omitempty"`
 }
 
+func (u *OAuth) tools(ctx context.Context, c *call) ([]byte, *upstreamFailure) {
+	token, err := u.Access(ctx, "")
+	if err != nil {
+		return nil, &upstreamFailure{reason: failureFrom(err, accessFailure)}
+	}
+	s := session{
+		endpoint: &u.endpoint,
+		authorize: func(req *http.Request, _ string) error {
+			req.Header.Set("Authorization", "Bearer "+token)
+			return nil
+		},
+		onUnauthorized: func(ctx context.Context) { _, _ = u.startAccess(ctx, token) },
+	}
+	if c != nil && u.config.ElicitationProbe {
+		return s.probeCall(ctx, &c.toolParams)
+	}
+	return s.tools(ctx, c)
+}
+
 type oauthClient struct {
 	ID     string `json:"client_id"`
 	Secret string `json:"client_secret"`
 }
 
-func (u *Upstream) registeredClient(id string) (oauthClient, error) {
+func (u *OAuth) registeredClient(id string) (oauthClient, error) {
 	if u.config.ClientFile == "" {
 		return oauthClient{ID: id}, nil
 	}
@@ -46,7 +65,7 @@ func (u *Upstream) registeredClient(id string) (oauthClient, error) {
 	return c, nil
 }
 
-func (u *Upstream) form(ctx context.Context, endpoint string, c oauthClient, fields url.Values, out any) error {
+func (u *OAuth) form(ctx context.Context, endpoint string, c oauthClient, fields url.Values, out any) error {
 	fields.Set("client_id", c.ID)
 	if c.Secret != "" {
 		fields.Set("client_secret", c.Secret)
@@ -59,7 +78,7 @@ func (u *Upstream) form(ctx context.Context, endpoint string, c oauthClient, fie
 	return exchange(u.client, req, out)
 }
 
-func (u *Upstream) grant(ctx context.Context, c oauthClient, fields url.Values) (string, error) {
+func (u *OAuth) grant(ctx context.Context, c oauthClient, fields url.Values) (string, error) {
 	var reply struct {
 		Access  string `json:"access_token"`
 		Refresh string `json:"refresh_token"`
@@ -90,7 +109,7 @@ type accessResult struct {
 	err   error
 }
 
-func (u *Upstream) Access(ctx context.Context, rejected string) (string, error) {
+func (u *OAuth) Access(ctx context.Context, rejected string) (string, error) {
 	result, err := u.startAccess(ctx, rejected)
 	if err != nil {
 		return "", err
@@ -103,7 +122,7 @@ func (u *Upstream) Access(ctx context.Context, rejected string) (string, error) 
 	}
 }
 
-func (u *Upstream) startAccess(ctx context.Context, rejected string) (<-chan accessResult, error) {
+func (u *OAuth) startAccess(ctx context.Context, rejected string) (<-chan accessResult, error) {
 	lock, err := u.lock(ctx)
 	if err != nil {
 		return nil, err
@@ -134,7 +153,7 @@ func (u *Upstream) startAccess(ctx context.Context, rejected string) (<-chan acc
 	return result, nil
 }
 
-func (u *Upstream) Revoke(ctx context.Context) error {
+func (u *OAuth) Revoke(ctx context.Context) error {
 	lock, err := u.lock(ctx)
 	if err != nil {
 		return err

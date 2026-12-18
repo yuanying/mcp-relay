@@ -51,6 +51,13 @@
         "offline_access",
         "mcp.tools"
       ]
+    },
+    {
+      "id": "bookshelf",
+      "kind": "internal",
+      "url": "https://bookshelf.home.svc/mcp",
+      "token_file": "/var/run/bookshelf/token",
+      "ca_file": "/etc/bookshelf/ca.crt"
     }
   ]
 }

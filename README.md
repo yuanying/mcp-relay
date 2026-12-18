@@ -1,27 +1,57 @@
 # mcp-relay
 
-kutara house から受けた道具の一覧取得と呼び出しを、オーナーの OAuth 資格で上流の MCP サーバーに取り次ぎます。
+kutara house から受けた道具の一覧取得と呼び出しを上流の MCP サーバーに取り次ぎます。
+OAuth の上流にはオーナーの資格で、内部サービスには中継の ServiceAccount で接続します。
 在室と道具の許可は家が確かめます。中継は家以外の要求を断り、上流の鍵を家にも住人にも渡しません。
 
 **実際の Google と COROS への接続は、本番で本人と初めて確かめます。** テストはローカルの偽の TokenReview、OAuth、MCP サーバーを使います。
 
 ## Pod を準備する
 
-1. [設定例](config.example.json) を複製し、`house` に家の ServiceAccount の完全な名前を指定します。
+1. [設定例](config.example.json) を複製し、使わない上流を削除します。`house` に家の ServiceAccount の完全な名前を指定します。
    `audience` は中継専用にし、家の projected ServiceAccount token の audience と合わせます。
    家には中継の HTTPS オリジンとその token のファイルだけを指定します。
 2. 中継専用の ServiceAccount を作ります。ClusterRole で `authentication.k8s.io` の `tokenreviews` に `create` だけを許し、ClusterRoleBinding で結びます。
    中継は標準の ServiceAccount マウントの CA と token を使って `https://kubernetes.default.svc` に問い合わせます。Secret の読み書き権限は要りません。
 3. 設定を `/etc/mcp-relay/config.json` にマウントします。場所を変える場合は Pod の環境変数 `MCP_RELAY_CONFIG` を指定します。
    家が信頼する証明書と秘密鍵を `tls_cert` と `tls_key` にマウントします。中継は HTTPS の 8443 番で待ちます。証明書や設定を変えたら Pod を作り直します。
-4. `key_file` に暗号学的乱数の **32 バイトのバイナリ**を別の Secret からマウントします。改行や Base64 の文字列を含めません。
+4. OAuth の上流を使う場合は、`key_file` に暗号学的乱数の **32 バイトのバイナリ**を別の Secret からマウントします。改行や Base64 の文字列を含めません。
    `/data` に PVC をマウントし、UID 65532 が `data_dir` を作成できるようにします。
    ファイルロック、同じディレクトリでの rename と fsync が使えるボリュームが必要です。鍵や PVC を失うと再ログインが必要です。
-5. 次節のクライアントを用意します。イメージ `ghcr.io/yuanying/mcp-relay:<tag>` を 1 Pod、更新方式 Recreate で動かします。
+5. 次節の手順で上流を準備します。イメージ `ghcr.io/yuanying/mcp-relay:<tag>` を 1 Pod、更新方式 Recreate で動かします。
    終了時は要求と進行中の token 更新を待つため、Pod の終了猶予は 45 秒以上を確保してください。
    既定のコマンドは `/mcp-relay serve` です。ログイン前でも起動できます。Pod の exec と port-forward は管理者に限ってください。
 
 ## 上流を準備する
+
+上流ごとに `kind` を指定します。省略時は `oauth` です。OAuth の上流は HTTPS に限り、住人と部屋の ID を送りません。
+
+### 内部サービス（本棚）
+
+書斎に置く本棚の例です。中継の `servers` に次の項目を追加します。
+[家の設定](https://github.com/yuanying/penelope/blob/main/docs/house/config.md#部屋に置く-mcp-サーバー)では `mcp.servers` に同じ ID と許す道具を登録し、書斎の `mcp_servers` に `"bookshelf"` を追加します。
+
+```json
+{
+  "id": "bookshelf",
+  "kind": "internal",
+  "url": "https://bookshelf.home.svc/mcp",
+  "token_file": "/var/run/bookshelf/token",
+  "ca_file": "/etc/bookshelf/ca.crt"
+}
+```
+
+1. 中継の Pod に上流専用の [projected ServiceAccount token](https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/#serviceaccount-token-volume-projection) をマウントします。
+   volume の `serviceAccountToken.audience` を上流と合わせます。例は `bookshelf` です。中継は上流への HTTP 要求ごとに `token_file` を読み直し、`Authorization: Bearer` で送ります。
+2. HTTPS で独自の CA を使う場合は `ca_file` に PEM 形式の証明書をマウントします。この上流の検証にはそのファイルの CA だけを使います。省略時はシステムの CA を使います。
+   平文では token と呼び出し内容が経路上で読めます。経路を保護できる場合に限り、`ca_file` を省いて `http://bookshelf.home.svc:8080/mcp` のように指定できます。
+   HTTP を許すのはホスト名が `.svc` または `.svc.cluster.local` で終わる内部サービスだけです。
+3. 上流は TokenReview で自分専用の audience と中継の ServiceAccount 名の完全一致を確かめます。確認できなければ要求を断ります。
+   `tools/call` では、家が確かめた住人と部屋の ID が `Kutara-Resident` と `Kutara-Room` に届きます。本棚は引数ではなく、このヘッダーで書き手を決めます。
+   中継は道具の引数に ID を足しません。一覧取得や初期化には両ヘッダーを付けません。
+
+内部サービスは MCP `2025-11-25`、`2025-06-18`、`2025-03-26` のセッションに対応します。
+OAuth の設定欄や `elicitation_probe` があれば起動しません。`login` と `revoke` も受け付けません。
 
 ### Gmail と Google Calendar
 
@@ -94,8 +124,8 @@ kubectl -n relay exec -it mcp-relay-0 -- /mcp-relay revoke gmail
 
 - token 不正は 401、別の主体は 403、審査不能は 503 です。不正な本文は 400、未登録の上流は 404、64 KiB 超の本文は 413 です。
 - 上流の認証・通信失敗と全ページ合計で 8 MiB 超の応答は 502、認証と全ページを含め 25 秒で 504 です。家は 30 秒待ちます。
-- access token の残りが 1 分以下なら送る前に更新します。上流の 401 では次の要求のために更新します。更新開始後は家が接続を切っても、独立した 15 秒の期限で新しい組を取得し、保存します。
-  書き込みの二重実行を避けるため、道具を自動で呼び直しません。
+- OAuth の上流では access token の残りが 1 分以下なら送る前に更新します。上流の 401 では次の要求のために更新します。更新開始後は家が接続を切っても、独立した 15 秒の期限で新しい組を取得し、保存します。
+- どちらの上流でも、書き込みの二重実行を避けるため道具を自動で呼び直しません。
 - 道具自身の失敗は 200 の `isError: true` です。ログには HTTP の結果と、認証済みの呼び出しの住人・部屋・上流・道具を記録します。
 
 ## 開発
