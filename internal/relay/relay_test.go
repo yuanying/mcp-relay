@@ -242,7 +242,18 @@ func TestListLogsFailureWithoutUpstreamBodyOrHeaders(t *testing.T) {
 		status                      int
 		media, body, reason, detail string
 	}{
-		{"HTTP status", 429, "text/plain", "private-body", "http_status", `"upstream_status":429`},
+		{"HTTP status", 429, "text/plain", "private-body", "http_status", ""},
+		{
+			"HTTP error with JSON-RPC code", 400, "application/json",
+			`{"jsonrpc":"2.0","id":2,"error":{"code":-32021,"message":"private-message","data":"private-data"}}`,
+			"http_status", `"rpc_code":-32021`,
+		},
+		{
+			"HTTP error with SSE code only", 400, "text/event-stream",
+			`data: {"jsonrpc":"2.0","id":1,"method":"private-method"}` + "\n\n" +
+				`data: {"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"private-message"}}` + "\n\n",
+			"http_status", `"rpc_code":-32602`,
+		},
 		{"media type without parameters", 200, "text/html; boundary=private-boundary", "private-body", "content_type", `"media_type":"text/html"`},
 		{"invalid media type", 200, "private-header", "private-body", "content_type", ""},
 		{"invalid method name", 200, "text/event-stream", `data: {"jsonrpc":"2.0","id":1,"method":"Bearer private-token"}` + "\n\n", "server_request", ""},
@@ -261,7 +272,10 @@ func TestListLogsFailureWithoutUpstreamBodyOrHeaders(t *testing.T) {
 				_, _ = io.WriteString(w, tc.body)
 			})
 			w, logs := request(t, authorized(t, s), "list", "{}")
-			checkFailure(t, w, logs, tc.reason)
+			record := checkFailure(t, w, logs, tc.reason)
+			if tc.status/100 != 2 && record["upstream_status"] != float64(tc.status) {
+				t.Fatalf("missing upstream status %d: %s", tc.status, logs)
+			}
 			if !strings.Contains(logs, tc.detail) {
 				t.Fatalf("missing %s: %s", tc.detail, logs)
 			}

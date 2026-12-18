@@ -188,7 +188,9 @@ func (s *session) send(ctx context.Context, method string, params, out any) *ups
 	if err != nil {
 		return &upstreamFailure{reason: invalidJSON}
 	}
-	res, err := s.request(ctx, "POST", bytes.NewReader(data))
+	requestCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	res, err := s.request(requestCtx, "POST", bytes.NewReader(data))
 	if err != nil {
 		return &upstreamFailure{reason: failureFrom(err, transportFailure)}
 	}
@@ -199,7 +201,16 @@ func (s *session) send(ctx context.Context, method string, params, out any) *ups
 		return &upstreamFailure{reason: unauthorized, status: res.StatusCode}
 	}
 	if res.StatusCode/100 != 2 {
-		return &upstreamFailure{reason: httpStatus, status: res.StatusCode}
+		failure := &upstreamFailure{reason: httpStatus, status: res.StatusCode}
+		budget := time.Second
+		if deadline, ok := ctx.Deadline(); ok {
+			budget = min(budget, time.Until(deadline)/2)
+		}
+		defer time.AfterFunc(budget, cancel).Stop()
+		if detail := s.readResponse(res, &struct{}{}); detail != nil {
+			failure.rpcCode = detail.rpcCode
+		}
+		return failure
 	}
 	if out == nil {
 		return nil
@@ -207,10 +218,14 @@ func (s *session) send(ctx context.Context, method string, params, out any) *ups
 	if method == "initialize" {
 		s.id = res.Header.Get("Mcp-Session-Id")
 	}
+	return s.readResponse(res, out)
+}
+
+func (s *session) readResponse(res *http.Response, out any) *upstreamFailure {
 	media, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
 	switch media {
 	case "application/json":
-		data, err = readBounded(res.Body, maxEnvelope)
+		data, err := readBounded(res.Body, maxEnvelope)
 		if err != nil {
 			return &upstreamFailure{reason: failureFrom(err, transportFailure)}
 		}
