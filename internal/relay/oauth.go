@@ -23,6 +23,7 @@ type Server struct {
 	Scopes           []string `json:"scopes"`
 	OfflineConsent   bool     `json:"offline_consent,omitempty"`
 	Resource         bool     `json:"resource,omitempty"`
+	ElicitationProbe bool     `json:"elicitation_probe,omitempty"`
 }
 
 type oauthClient struct {

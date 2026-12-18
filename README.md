@@ -70,7 +70,17 @@ kubectl -n relay exec -it mcp-relay-0 -- /mcp-relay revoke gmail
 
 上流で取り消しに成功してからローカルの組を削除します。失敗した場合は上流のアカウント設定でも認可を確認してください。
 再ログインだけでは古い認可の取り消しにはなりません。接続先やスコープを含む上流の設定を変える前に、古い設定のまま取り消してください。
-暗号文は上流の設定と結び付いているため、変更後には読み出せません。
+暗号文は上流の設定と結び付いているため、変更後には読み出せません。次の診断の切り替えだけなら取り消しは不要です。
+
+## Google の承認要求を調べる
+
+対象の上流だけに `"elicitation_probe": true` を追加して Pod を作り直します。既定は無効です。
+有効な上流の `tools/call` だけが MCP `2026-07-28` で form elicitation への対応を伝えます。
+承認が不要なら通常どおり道具が実行されます。試すときは実行されてもよい内容を指定してください。
+
+承認が必要なら中継は答えも再送もせず、家に 502 を返します。ログの `result_type` が `input_required` のとき、
+`input_keys` は入力欄の識別子、`choices` は [Google の承認の選択肢](https://developers.google.com/workspace/guides/mcp-elicitation#approval-choices)のうち
+`approval_choice` に届いた既知の値、`has_request_state` は継続に使う値の有無です。診断後は設定を外して Pod を作り直します。
 
 ## 家からの要求
 

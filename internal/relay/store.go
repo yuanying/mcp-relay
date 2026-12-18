@@ -42,7 +42,9 @@ func Open(cfg Server, dir string, key []byte, client *http.Client) (*Upstream, e
 	if err != nil {
 		return nil, err
 	}
-	binding, err := json.Marshal(cfg)
+	grantConfig := cfg
+	grantConfig.ElicitationProbe = false
+	binding, err := json.Marshal(grantConfig)
 	if err != nil {
 		return nil, err
 	}
