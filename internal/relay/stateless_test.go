@@ -139,6 +139,9 @@ func TestStatelessListLogsOnlyNamesOfToolsWithHeaderAnnotations(t *testing.T) {
 		]}`
 	})
 	w, logs := request(t, u, "list", "{}")
+	if !strings.Contains(w.Body.String(), `"regional"`) {
+		t.Fatal("missing annotated tool in list response")
+	}
 	if w.Code != 200 || !strings.Contains(logs, `"regional"`) || strings.Contains(logs, "ordinary") || strings.Contains(logs, "private-") {
 		t.Fatalf("list %d %s", w.Code, logs)
 	}

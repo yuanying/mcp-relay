@@ -31,6 +31,7 @@ Google の承認要求は、呼び出しによって選べる許可の範囲が�
 - Related: [ADR-0002 家の ServiceAccount だけを通す](0002-verify-the-house.md)
 - Related: [ADR-0003 上流ごとに token を暗号化して PVC に持つ](0003-store-encrypted-tokens.md)
 - Related: [ADR-0004 本人が Pod の中でログインする](0004-login-inside-the-pod.md)
+- Related: [ADR-0007 OAuth の上流ごとに MCP の版を選ぶ](0007-select-mcp-protocol-per-oauth-server.md)（診断時の例外は ADR-0007 で廃止した。`x-mcp-header` の警告に限り一覧の道具名を記録する）
 
 ## References
 
