@@ -26,6 +26,7 @@
 - Related: [ADR-0002 家の ServiceAccount だけを通す](0002-verify-the-house.md)
 - Related: [ADR-0003 上流ごとに token を暗号化して PVC に持つ](0003-store-encrypted-tokens.md)
 - Related: [ADR-0005 ログは呼び出し元と処理の記録に限る](0005-keep-secrets-out-of-logs.md)
+- Related: [ADR-0006 内部サービスには中継の ServiceAccount で接続し、道具の呼び出しに住人と部屋を添える](0006-authenticate-internal-services.md)
 
 ## References
 

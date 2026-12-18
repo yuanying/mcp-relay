@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/yuanying/mcp-relay/internal/relay"
@@ -18,13 +19,16 @@ import (
 func TestInternalServiceUsesCurrentBearerAndSendsIdentityOnlyOnCall(t *testing.T) {
 	dir := t.TempDir()
 	token := dir + "/token"
+	var closed atomic.Bool
 	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var msg struct {
 			Method string
 			ID     int
 			Params json.RawMessage
 		}
-		if err := json.NewDecoder(r.Body).Decode(&msg); err != nil {
+		if r.Method == http.MethodDelete {
+			msg.Method = r.Method
+		} else if err := json.NewDecoder(r.Body).Decode(&msg); err != nil {
 			t.Error(err)
 			return
 		}
@@ -36,7 +40,11 @@ func TestInternalServiceUsesCurrentBearerAndSendsIdentityOnlyOnCall(t *testing.T
 		}
 		w.Header().Set("Content-Type", "application/json")
 		switch msg.Method {
+		case http.MethodDelete:
+			closed.Store(true)
+			w.WriteHeader(204)
 		case "initialize":
+			w.Header().Set("Mcp-Session-Id", "bookshelf-session")
 			if r.Header.Get("Authorization") != "Bearer initial" {
 				t.Error("missing relay credential on initialize")
 			}
@@ -86,9 +94,47 @@ func TestInternalServiceUsesCurrentBearerAndSendsIdentityOnlyOnCall(t *testing.T
 		r.Header.Set("Kutara-Resident", "spoofed")
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
+		servers["bookshelf"].Wait()
+		if !closed.Swap(false) {
+			t.Errorf("missing session DELETE after %s", tc.op)
+		}
 		if w.Code != 200 {
 			t.Fatalf("%s returned %d", tc.op, w.Code)
 		}
+	}
+}
+
+func TestRejectMixedCredentialsUnsafeCAAndOAuthCommandsForInternalServices(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/config.json"
+	t.Setenv("MCP_RELAY_CONFIG", path)
+	const service = `"kind":"internal","token_file":"/run/bookshelf/token"`
+	const provider = `"issuer":"https://auth.example","authorization_url":"https://auth.example/login",
+		"token_url":"https://auth.example/token","revoke_url":"https://auth.example/revoke",
+		"scopes":["read"],"client_file":"/etc/client.json"`
+	const oauthOnly = "login and revoke require an OAuth server"
+	for _, tc := range []struct {
+		name, scheme, fields, command, want string
+	}{
+		{"OAuth field on internal", "https", service + `,"scopes":[]`, "revoke", "invalid configuration"},
+		{"service token on OAuth", "https", provider + `,"token_file":"/run/bookshelf/token"`, "revoke", "invalid configuration"},
+		{"CA on HTTP", "http", service + `,"ca_file":"/etc/ca.crt"`, "revoke", "invalid configuration"},
+		{"missing CA", "https", service + fmt.Sprintf(`,"ca_file":%q`, dir+"/missing"), "revoke", "cannot load internal service CA"},
+		{"internal login", "https", service, "login", oauthOnly},
+		{"internal revoke", "https", service, "revoke", oauthOnly},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := fmt.Sprintf(`{"audience":"relay","house":"system:serviceaccount:home:house",
+				"tls_cert":"/tls/crt","tls_key":"/tls/key","data_dir":%q,"key_file":%q,
+				"servers":[{"id":"bookshelf","url":"%s://bookshelf.home.svc/mcp",%s}]}`,
+				dir, dir+"/key", tc.scheme, tc.fields)
+			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := run(t.Context(), []string{tc.command, "bookshelf"}); err == nil || err.Error() != tc.want {
+				t.Fatalf("got %v, want %s", err, tc.want)
+			}
+		})
 	}
 }
 

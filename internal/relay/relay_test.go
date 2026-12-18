@@ -206,6 +206,16 @@ func checkFailure(t *testing.T, w *httptest.ResponseRecorder, logs, reason strin
 	return record
 }
 
+func TestMissingServiceTokenFailsWithoutContactingUpstreamOrLoggingSecrets(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("contacted upstream without a service token")
+	}))
+	defer s.Close()
+	u := NewInternal(s.URL, t.TempDir()+"/private-token", s.Client())
+	w, logs := request(t, u, "call", callBody)
+	checkFailure(t, w, logs, "access")
+}
+
 func TestProbeUsesExistingGrantToRequestFormOnceAndLogsOnlyApprovalIdentifiers(t *testing.T) {
 	calls := 0
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
