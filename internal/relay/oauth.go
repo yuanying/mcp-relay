@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 )
 
 type OAuthConfig struct {
+	House            string   `json:"-"`
 	ID               string   `json:"id"`
 	URL              string   `json:"url"`
 	Protocol         string   `json:"protocol,omitempty"`
@@ -27,12 +29,29 @@ type OAuthConfig struct {
 	Resource         bool     `json:"resource,omitempty"`
 }
 
-func (u *OAuth) tools(ctx context.Context, c *call, log *slog.Logger) ([]byte, *upstreamFailure) {
-	token, err := u.Access(ctx, "")
+func (u *OAuth) tools(ctx context.Context, c *call, log *slog.Logger) (toolReply, *upstreamFailure) {
+	access, err := u.access(ctx, "")
 	if err != nil {
-		return nil, &upstreamFailure{reason: failureFrom(err, accessFailure)}
+		return toolReply{}, &upstreamFailure{reason: failureFrom(err, accessFailure)}
 	}
-	s := session{
+	s := u.session(access.token, log)
+	if c == nil || s.version != StatelessProtocol {
+		data, failure := s.tools(ctx, c)
+		return toolReply{data: data}, failure
+	}
+	var result callResult
+	if failure := s.send(ctx, "tools/call", rpcParams{toolParams: &c.toolParams}, &result); failure != nil {
+		return toolReply{}, failure
+	}
+	if result.prompt != nil {
+		return u.savePrompt(c.toolParams, access.loginID, result.prompt)
+	}
+	data, failure := result.marshal()
+	return toolReply{data: data}, failure
+}
+
+func (u *OAuth) session(token string, log *slog.Logger) session {
+	return session{
 		endpoint: &u.endpoint,
 		version:  u.config.Protocol,
 		log:      log,
@@ -42,7 +61,6 @@ func (u *OAuth) tools(ctx context.Context, c *call, log *slog.Logger) ([]byte, *
 		},
 		onUnauthorized: func(ctx context.Context) { _, _ = u.startAccess(ctx, token) },
 	}
-	return s.tools(ctx, c)
 }
 
 type oauthClient struct {
@@ -78,7 +96,7 @@ func (u *OAuth) form(ctx context.Context, endpoint string, c oauthClient, fields
 	return exchange(u.client, req, out)
 }
 
-func (u *OAuth) grant(ctx context.Context, c oauthClient, fields url.Values) (string, error) {
+func (u *OAuth) grant(ctx context.Context, c oauthClient, loginID string, fields url.Values) (string, error) {
 	var reply struct {
 		Access  string `json:"access_token"`
 		Refresh string `json:"refresh_token"`
@@ -97,7 +115,7 @@ func (u *OAuth) grant(ctx context.Context, c oauthClient, fields url.Values) (st
 	if reply.Access == "" || reply.Refresh == "" || reply.Expires <= 0 {
 		return "", errors.New("incomplete token pair")
 	}
-	next := credential{c.ID, reply.Access, reply.Refresh, start.Add(time.Duration(reply.Expires) * time.Second)}
+	next := credential{ClientID: c.ID, Access: reply.Access, Refresh: reply.Refresh, Expires: start.Add(time.Duration(reply.Expires) * time.Second), LoginID: loginID}
 	if err := u.save(next); err != nil {
 		return "", err
 	}
@@ -105,20 +123,25 @@ func (u *OAuth) grant(ctx context.Context, c oauthClient, fields url.Values) (st
 }
 
 type accessResult struct {
-	token string
-	err   error
+	token, loginID string
+	err            error
 }
 
 func (u *OAuth) Access(ctx context.Context, rejected string) (string, error) {
+	r, err := u.access(ctx, rejected)
+	return r.token, err
+}
+
+func (u *OAuth) access(ctx context.Context, rejected string) (accessResult, error) {
 	result, err := u.startAccess(ctx, rejected)
 	if err != nil {
-		return "", err
+		return accessResult{}, err
 	}
 	select {
 	case <-ctx.Done():
-		return "", ctx.Err()
+		return accessResult{}, ctx.Err()
 	case r := <-result:
-		return r.token, r.err
+		return r, r.err
 	}
 }
 
@@ -132,10 +155,17 @@ func (u *OAuth) startAccess(ctx context.Context, rejected string) (<-chan access
 		_ = lock.Close()
 		return nil, err
 	}
+	if c.LoginID == "" && u.config.Protocol == StatelessProtocol {
+		c.LoginID = rand.Text()
+		if err := u.save(c); err != nil {
+			_ = lock.Close()
+			return nil, err
+		}
+	}
 	result := make(chan accessResult, 1)
 	if c.Access != rejected && time.Until(c.Expires) > time.Minute {
 		_ = lock.Close()
-		result <- accessResult{token: c.Access}
+		result <- accessResult{token: c.Access, loginID: c.LoginID}
 		return result, nil
 	}
 	u.background.Go(func() {
@@ -147,8 +177,8 @@ func (u *OAuth) startAccess(ctx context.Context, rejected string) (<-chan access
 			result <- accessResult{err: err}
 			return
 		}
-		token, err := u.grant(refresh, client, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {c.Refresh}})
-		result <- accessResult{token, err}
+		token, err := u.grant(refresh, client, c.LoginID, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {c.Refresh}})
+		result <- accessResult{token: token, loginID: c.LoginID, err: err}
 	})
 	return result, nil
 }

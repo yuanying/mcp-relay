@@ -104,6 +104,11 @@ func loadCA(path string) (*tls.Config, error) {
 }
 
 func serve(ctx context.Context, c config, servers map[string]relay.Upstream) error {
+	defer func() {
+		for _, u := range servers {
+			u.Wait()
+		}
+	}()
 	const serviceAccount = "/var/run/secrets/kubernetes.io/serviceaccount/"
 	tlsConfig, err := loadCA(serviceAccount + "ca.crt")
 	if err != nil {
@@ -113,23 +118,38 @@ func serve(ctx context.Context, c config, servers map[string]relay.Upstream) err
 		Client: &http.Client{CheckRedirect: relay.NoRedirect, Transport: &http.Transport{TLSClientConfig: tlsConfig}},
 		API:    "https://kubernetes.default.svc", TokenFile: serviceAccount + "token", Audience: c.Audience, House: c.House,
 	}
+	cert, err := tls.LoadX509KeyPair(c.TLSCert, c.TLSKey)
+	if err != nil {
+		return errors.New("cannot load HTTPS certificate")
+	}
+	listener, err := net.Listen("tcp", ":8443")
+	if err != nil {
+		return errors.New("cannot listen on HTTPS port")
+	}
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	for _, upstream := range servers {
+		if u, ok := upstream.(*relay.OAuth); ok {
+			u.RecoverApprovals(logger)
+		}
+	}
 	server := http.Server{
-		Addr:              ":8443",
-		Handler:           relay.Handler{Servers: servers, Check: reviewer.Check, Log: slog.New(slog.NewJSONHandler(os.Stderr, nil))},
+		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12},
+		Handler:           relay.Handler{Servers: servers, Check: reviewer.Check, Log: logger},
 		ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute,
 	}
 	done := make(chan struct{})
-	go func() {
-		<-ctx.Done()
+	stop := context.AfterFunc(ctx, func() {
 		_ = server.Shutdown(context.Background())
-		for _, u := range servers {
-			u.Wait()
-		}
 		close(done)
-	}()
-	if err := server.ListenAndServeTLS(c.TLSCert, c.TLSKey); !errors.Is(err, http.ErrServerClosed) {
+	})
+	err = server.ServeTLS(listener, "", "")
+	if stop() {
+		_ = server.Shutdown(context.Background())
+	} else {
+		<-done
+	}
+	if !errors.Is(err, http.ErrServerClosed) {
 		return errors.New("cannot serve HTTPS")
 	}
-	<-done
 	return nil
 }

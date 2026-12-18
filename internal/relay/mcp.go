@@ -99,6 +99,8 @@ func (s *session) tools(ctx context.Context, c *call) ([]byte, *upstreamFailure)
 
 type rpcParams struct {
 	*toolParams
+	RequestState    string            `json:"requestState,omitempty"`
+	InputResponses  map[string]any    `json:"inputResponses,omitempty"`
 	Cursor          string            `json:"cursor,omitempty"`
 	Meta            map[string]any    `json:"_meta,omitempty"`
 	ProtocolVersion string            `json:"protocolVersion,omitempty"`
@@ -126,6 +128,11 @@ func (s *session) initialize(ctx context.Context) *upstreamFailure {
 		return &upstreamFailure{reason: invalidResponse}
 	}
 	return s.send(ctx, "notifications/initialized", rpcParams{}, nil)
+}
+
+type callResult struct {
+	toolResult
+	prompt json.RawMessage
 }
 
 type toolResult struct {
@@ -280,7 +287,7 @@ func (s *session) send(ctx context.Context, method string, params rpcParams, out
 		params.Meta = map[string]any{
 			"io.modelcontextprotocol/protocolVersion":    s.version,
 			"io.modelcontextprotocol/clientInfo":         clientInfo(),
-			"io.modelcontextprotocol/clientCapabilities": struct{}{},
+			"io.modelcontextprotocol/clientCapabilities": map[string]any{"elicitation": map[string]any{"form": struct{}{}}},
 		}
 	}
 	message := rpcRequest{JSONRPC: "2.0", Method: method, Params: params}
@@ -380,6 +387,10 @@ func (s *session) decode(data []byte, out any) *upstreamFailure {
 		switch result.ResultType {
 		case "", "complete":
 		case string(inputRequired):
+			if call, ok := out.(*callResult); ok {
+				call.prompt = response.Result
+				return nil
+			}
 			return &upstreamFailure{reason: inputRequired}
 		default:
 			return &upstreamFailure{reason: invalidResponse}

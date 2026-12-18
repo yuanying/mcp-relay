@@ -169,6 +169,7 @@ func (c config) openServers() (map[string]relay.Upstream, error) {
 	}
 	client := &http.Client{CheckRedirect: relay.NoRedirect}
 	for _, s := range c.Servers.oauth {
+		s.House = c.House
 		u, err := relay.Open(s, c.DataDir, key, client)
 		if err != nil {
 			return nil, errors.New("cannot initialize encrypted storage")
