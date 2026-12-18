@@ -43,6 +43,8 @@ func TestRejectedRequestsNeverReachMCP(t *testing.T) {
 		{"missing bearer", "test/tools/list", "{}", 401, 401},
 		{"not house", "test/tools/call", callBody, 403, 403},
 		{"review failed", "test/tools/call", callBody, 503, 503},
+		{"approval answer", "test/approvals/5d62ec7e-79cf-4623-b45a-d723448c04ab/answer", `{"choice":"once"}`, 403, 403},
+		{"approval ack", "test/approvals/5d62ec7e-79cf-4623-b45a-d723448c04ab/ack", "{}", 401, 401},
 		{"unknown server", "wrong/tools/list", "{}", 200, 404},
 		{"no resident", "test/tools/call", `{"room_id":"room","name":"tool","arguments":{}}`, 200, 400},
 		{"no room", "test/tools/call", `{"resident_id":"user","name":"tool","arguments":{}}`, 200, 400},
@@ -73,7 +75,7 @@ func authorized(t *testing.T, s *httptest.Server) *OAuth {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := u.save(credential{"registered", "access-secret", "refresh-secret", time.Now().Add(time.Hour)}); err != nil {
+	if err := u.save(credential{ClientID: "registered", Access: "access-secret", Refresh: "refresh-secret", Expires: time.Now().Add(time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(u.Wait)

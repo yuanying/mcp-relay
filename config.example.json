@@ -8,6 +8,7 @@
   "servers": [
     {
       "id": "gmail",
+      "kind": "oauth",
       "protocol": "2026-07-28",
       "url": "https://gmailmcp.googleapis.com/mcp/v1self",
       "issuer": "https://accounts.google.com",
@@ -24,6 +25,7 @@
     },
     {
       "id": "calendar",
+      "kind": "oauth",
       "protocol": "2026-07-28",
       "url": "https://calendarmcp.googleapis.com/mcp/v1",
       "issuer": "https://accounts.google.com",

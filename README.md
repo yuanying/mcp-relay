@@ -17,9 +17,9 @@ OAuth の上流にはオーナーの資格で、内部サービスには中継�
    家が信頼する証明書と秘密鍵を `tls_cert` と `tls_key` にマウントします。中継は HTTPS の 8443 番で待ちます。証明書や設定を変えたら Pod を作り直します。
 4. OAuth の上流を使う場合は、`key_file` に暗号学的乱数の **32 バイトのバイナリ**を別の Secret からマウントします。改行や Base64 の文字列を含めません。
    `/data` に PVC をマウントし、UID 65532 が `data_dir` を作成できるようにします。
-   ファイルロック、同じディレクトリでの rename と fsync が使えるボリュームが必要です。鍵や PVC を失うと再ログインが必要です。
+   ファイルロック、同じディレクトリでの rename と fsync が使えるボリュームが必要です。鍵や PVC を失うと再ログインが必要です。保存した承認や結果も復元できません。
 5. 次節の手順で上流を準備します。イメージ `ghcr.io/yuanying/mcp-relay:<tag>` を 1 Pod、更新方式 Recreate で動かします。
-   終了時は要求と進行中の token 更新を待つため、Pod の終了猶予は 45 秒以上を確保してください。
+   同じ PVC で複数の `serve` を同時に動かさないでください。終了時は要求、承認後の呼び出し、token 更新を待つため、Pod の終了猶予は 70 秒以上を確保してください。
    既定のコマンドは `/mcp-relay serve` です。ログイン前でも起動できます。Pod の exec と port-forward は管理者に限ってください。
 
 ## 上流を準備する
@@ -34,9 +34,9 @@ OAuth の上流にはオーナーの資格で、内部サービスには中継�
 `protocol` を省くと、従来どおり `initialize` で `2025-11-25`、`2025-06-18`、`2025-03-26` のいずれかを選びます。
 未対応の版や、廃止した `elicitation_probe` があれば起動しません。
 
-`2026-07-28` では次の制限があります。
+`2026-07-28` では次のように動きます。
 
-- 中継は form elicitation への対応を伝えません。上流が `input_required` を返したら、ログに `reason` として記録し、家には 502 を返します。回答や再送はしません。
+- 一覧と呼び出しの `clientCapabilities` で form elicitation への対応を伝えます。[Google の承認](#google-の承認)以外の `input_required` は 502 です。
 - `inputSchema` に [`x-mcp-header` 注釈](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http#custom-headers-from-tool-parameters)がある道具には対応しません。
   一覧には残し、警告には道具名だけを記録します。呼び出し時は引数を `Mcp-Param-*` に写さないため、上流が `-32020` で断ることがあります。
 
@@ -131,6 +131,22 @@ kubectl -n relay exec -it mcp-relay-0 -- /mcp-relay revoke gmail
 - OAuth の上流では access token の残りが 1 分以下なら送る前に更新します。上流の 401 では次の要求のために更新します。更新開始後は家が接続を切っても、独立した 15 秒の期限で新しい組を取得し、保存します。
 - どちらの上流でも、書き込みの二重実行を避けるため道具を自動で呼び直しません。
 - 道具自身の失敗は 200 の `isError: true` です。ログには HTTP の結果と、認証済みの呼び出しの住人・部屋・上流・道具を記録します。
+
+### Google の承認
+
+Gmail と Google Calendar の `tools/call` で Google が本人に承認を求めた場合だけ、家に `202` と[承認待ち](https://github.com/yuanying/penelope/blob/main/docs/house/approvals.md#中継が返す承認待ち)を返します。家は同じ上流と承認 ID を使い、要求ごとに家の Bearer token を送ります。
+
+| 要求 | 本文 | 成功 |
+| --- | --- | --- |
+| `POST /v1/servers/<server>/approvals/<id>/answer` | `{"choice":"once"}` など、その回の選択肢を一つ | `202`、`choice` と `answered_at`。実行結果は別に取得します。 |
+| `GET /v1/servers/<server>/approvals/<id>` | なし | `200`、[状態と結果](https://github.com/yuanying/penelope/blob/main/docs/house/approvals.md#状態の読み方) |
+| `POST /v1/servers/<server>/approvals/<id>/ack` | `{}` | `204`。同じ受領を繰り返しても `204` です。 |
+
+- 期限は依頼から 7 日です。Google が示した一度の許可 `once`、拒否 `deny` がそろわなければ問いを取り次ぎません。道具全体への許可があるときだけ `always` も選べます。同じ Google アカウントと OAuth クライアントでその道具を使う他の住人や、別の宛先にも効きます。
+- 知らない ID や上流は 404、不正な選択は 400、期限切れや回答済みの依頼への回答、結果が出る前の受領は 409 です。回答の応答が途切れたら、再送せずに状態を読みます。
+- 許可を受けた中継は元の呼び出しを一度だけ再開します。拒否の通知が失敗しても `denied` のままです。無回答なら `expired` です。再開に着手した後に結果を確認できない場合や、状態と結果を合わせて 8 MiB を超えた場合は `unknown` です。書き込みが済んでいないか本人が確かめてください。
+- `data_dir` に `<server>.enc.approval-<id>` を作り、token と同じ `key_file` で一件ずつ暗号化します。再起動後も未着手の許可を処理します。再ログイン後の資格で古い依頼は実行しません。家や上流の設定を変える前に、承認と結果の受領を済ませてください。
+- 受領後は本文を消し、受領済みの印を残します。未受領の結果と印のために PVC の空きを確保してください。古いバックアップを復元してそのまま起動すると、実行済みの許可が未着手に戻る危険があります。[ADR-0008](docs/adr/0008-resume-google-tools-on-owner-approval.md) に判断の理由があります。
 
 ## 開発
 

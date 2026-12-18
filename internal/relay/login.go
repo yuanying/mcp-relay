@@ -77,7 +77,7 @@ func (u *OAuth) Login(ctx context.Context, l net.Listener, output io.Writer) err
 		return err
 	}
 	defer func() { _ = lock.Close() }()
-	_, err = u.grant(ctx, c, url.Values{"grant_type": {"authorization_code"}, "redirect_uri": {redirect}, "code": {code}, "code_verifier": {verifier}})
+	_, err = u.grant(ctx, c, rand.Text(), url.Values{"grant_type": {"authorization_code"}, "redirect_uri": {redirect}, "code": {code}, "code_verifier": {verifier}})
 	return err
 }
 

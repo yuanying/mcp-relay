@@ -6,17 +6,23 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 type statelessParams struct {
-	Name      string
-	Arguments json.RawMessage
-	Cursor    string
-	Meta      struct {
+	Name           string
+	Arguments      json.RawMessage
+	Cursor         string
+	RequestState   string
+	InputResponses map[string]struct {
+		Action  string
+		Content map[string]string
+	}
+	Meta struct {
 		Version      string                         `json:"io.modelcontextprotocol/protocolVersion"`
 		Client       struct{ Name, Version string } `json:"io.modelcontextprotocol/clientInfo"`
 		Capabilities map[string]any                 `json:"io.modelcontextprotocol/clientCapabilities"`
@@ -43,8 +49,8 @@ func statelessOAuth(t *testing.T, method string, result func(statelessParams) st
 		}
 		meta := msg.Params.Meta
 		if meta.Version != "2026-07-28" || meta.Client.Name != "mcp-relay" || meta.Client.Version == "" ||
-			meta.Capabilities == nil || len(meta.Capabilities) != 0 {
-			t.Error("want request metadata without optional capabilities")
+			!reflect.DeepEqual(meta.Capabilities, map[string]any{"elicitation": map[string]any{"form": map[string]any{}}}) {
+			t.Error("want stateless metadata with form elicitation")
 		}
 		w.Header().Set("Content-Type", "application/json")
 		name := r.Header.Get("Mcp-Name")
@@ -65,14 +71,26 @@ func statelessOAuth(t *testing.T, method string, result func(statelessParams) st
 		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":%s}`, msg.ID, result(msg.Params))
 	}))
 	t.Cleanup(s.Close)
-	cfg := authorized(t, s).config
+	cfg := OAuthConfig{ID: "test", URL: "https://calendarmcp.googleapis.com/mcp/v1"}
+	dir := t.TempDir()
+	u := openFakeGoogle(t, cfg, dir, s.URL)
+	if err := u.save(credential{ClientID: "registered", Access: "access-secret", Refresh: "refresh-secret", Expires: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
 	if err := json.Unmarshal([]byte(`{"protocol":"2026-07-28"}`), &cfg); err != nil {
 		t.Fatal(err)
 	}
-	u, err := Open(cfg, filepath.Dir(cfg.ClientFile), make([]byte, 32), s.Client())
+	cfg.House = "system:serviceaccount:home:house"
+	return openFakeGoogle(t, cfg, dir, s.URL)
+}
+
+func openFakeGoogle(t *testing.T, cfg OAuthConfig, dir, target string) *OAuth {
+	t.Helper()
+	u, err := Open(cfg, dir, make([]byte, 32), &http.Client{CheckRedirect: NoRedirect})
 	if err != nil {
 		t.Fatal(err)
 	}
+	u.url = target
 	t.Cleanup(u.Wait)
 	return u
 }
@@ -123,7 +141,7 @@ func TestStatelessListPassesHeaderValidationOnEveryPage(t *testing.T) {
 	}
 }
 
-func TestStatelessInputRequiredReturns502WithoutLoggingThePrompt(t *testing.T) {
+func TestUnsupportedInputRequiredReturns502WithoutLoggingThePrompt(t *testing.T) {
 	u := statelessOAuth(t, "tools/call", func(statelessParams) string {
 		return `{"resultType":"input_required","requestState":"private-state","inputRequests":{"private-key":{"method":"elicitation/create","params":{"message":"private-prompt"}}}}`
 	})

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -16,14 +17,18 @@ import (
 type credential struct {
 	ClientID, Access, Refresh string
 	Expires                   time.Time
+	LoginID                   string
 }
 
 type OAuth struct {
 	endpoint
-	config  OAuthConfig
-	file    string
-	aead    cipher.AEAD
-	binding []byte
+	config    OAuthConfig
+	file      string
+	aead      cipher.AEAD
+	binding   []byte
+	approvals sync.Mutex
+	active    map[string]bool
+	now       func() time.Time
 }
 
 func Open(cfg OAuthConfig, dir string, key []byte, client *http.Client) (*OAuth, error) {
@@ -44,7 +49,11 @@ func Open(cfg OAuthConfig, dir string, key []byte, client *http.Client) (*OAuth,
 	if err != nil {
 		return nil, err
 	}
-	return &OAuth{config: cfg, endpoint: endpoint{url: cfg.URL, client: client}, file: filepath.Join(dir, cfg.ID+".enc"), aead: aead, binding: binding}, nil
+	return &OAuth{
+		endpoint: endpoint{url: cfg.URL, client: client}, config: cfg,
+		file: filepath.Join(dir, cfg.ID+".enc"), aead: aead, binding: binding,
+		now: time.Now, active: make(map[string]bool),
+	}, nil
 }
 
 func (u *OAuth) lock(ctx context.Context) (*os.File, error) {
@@ -87,11 +96,15 @@ func (u *OAuth) load() (credential, error) {
 }
 
 func (u *OAuth) save(c credential) error {
-	data, err := json.Marshal(c)
+	return u.writeEncrypted(u.file, u.binding, c)
+}
+
+func (u *OAuth) writeEncrypted(path string, binding []byte, value any) error {
+	data, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	sealed := u.aead.Seal(nil, nil, data, u.binding)
+	sealed := u.aead.Seal(nil, nil, data, binding)
 	f, err := os.CreateTemp(filepath.Dir(u.file), ".grant-*")
 	if err != nil {
 		return err
@@ -108,7 +121,7 @@ func (u *OAuth) save(c credential) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if err = os.Rename(f.Name(), u.file); err != nil {
+	if err = os.Rename(f.Name(), path); err != nil {
 		return err
 	}
 	return u.syncDir()

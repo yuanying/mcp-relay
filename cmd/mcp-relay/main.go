@@ -113,6 +113,11 @@ func serve(ctx context.Context, c config, servers map[string]relay.Upstream) err
 		Client: &http.Client{CheckRedirect: relay.NoRedirect, Transport: &http.Transport{TLSClientConfig: tlsConfig}},
 		API:    "https://kubernetes.default.svc", TokenFile: serviceAccount + "token", Audience: c.Audience, House: c.House,
 	}
+	for _, upstream := range servers {
+		if u, ok := upstream.(*relay.OAuth); ok {
+			u.RecoverApprovals()
+		}
+	}
 	server := http.Server{
 		Addr:              ":8443",
 		Handler:           relay.Handler{Servers: servers, Check: reviewer.Check, Log: slog.New(slog.NewJSONHandler(os.Stderr, nil))},

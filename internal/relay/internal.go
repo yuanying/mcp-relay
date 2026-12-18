@@ -20,7 +20,7 @@ func NewInternal(url, tokenFile string, client *http.Client) Upstream {
 	return &internalService{endpoint: endpoint{url: url, client: client}, tokenFile: tokenFile}
 }
 
-func (u *internalService) tools(ctx context.Context, c *call, _ *slog.Logger) ([]byte, *upstreamFailure) {
+func (u *internalService) tools(ctx context.Context, c *call, _ *slog.Logger) (toolReply, *upstreamFailure) {
 	s := session{endpoint: &u.endpoint, authorize: func(req *http.Request, method string) error {
 		data, err := os.ReadFile(u.tokenFile)
 		token := strings.TrimSpace(string(data))
@@ -34,5 +34,6 @@ func (u *internalService) tools(ctx context.Context, c *call, _ *slog.Logger) ([
 		}
 		return nil
 	}}
-	return s.tools(ctx, c)
+	data, err := s.tools(ctx, c)
+	return toolReply{data: data}, err
 }

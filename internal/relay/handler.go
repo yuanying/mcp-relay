@@ -17,8 +17,13 @@ const (
 	maxResponse = 8 << 20
 )
 
+type toolReply struct {
+	data    []byte
+	pending bool
+}
+
 type Upstream interface {
-	tools(context.Context, *call, *slog.Logger) ([]byte, *upstreamFailure)
+	tools(context.Context, *call, *slog.Logger) (toolReply, *upstreamFailure)
 	Wait()
 }
 
@@ -54,20 +59,33 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusGatewayTimeout
 	}
 	log.Info("relay", "status", status)
-	if status != http.StatusOK {
+	if status != http.StatusOK && status != http.StatusAccepted {
 		w.WriteHeader(status)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
 	_, _ = w.Write(data)
 }
 
 func (h Handler) handle(ctx context.Context, r *http.Request, log *slog.Logger) ([]byte, int, *slog.Logger) {
 	path, ok := strings.CutPrefix(r.URL.EscapedPath(), "/v1/servers/")
-	id, op, _ := strings.Cut(path, "/tools/")
+	id, path, _ := strings.Cut(path, "/")
 	u := h.Servers[id]
-	if !ok || u == nil || (op != "list" && op != "call") {
+	if !ok || u == nil {
+		return nil, 404, log
+	}
+	if tail, found := strings.CutPrefix(path, "approvals/"); found {
+		oauth, ok := u.(*OAuth)
+		if !ok || oauth.config.Protocol != StatelessProtocol {
+			return nil, 404, log
+		}
+		data, status := oauth.approvalHTTP(r.WithContext(ctx), tail)
+		return data, status, log.With("server", id, "operation", "approval")
+	}
+	op, found := strings.CutPrefix(path, "tools/")
+	if !found || (op != "list" && op != "call") {
 		return nil, 404, log
 	}
 	if r.Method != "POST" {
@@ -99,7 +117,7 @@ func (h Handler) handle(ctx context.Context, r *http.Request, log *slog.Logger) 
 		return nil, 400, log
 	}
 	result, failure := u.tools(ctx, params, log)
-	if len(result) > maxResponse {
+	if len(result.data) > maxResponse {
 		failure = &upstreamFailure{reason: tooLarge}
 	}
 	if failure != nil {
@@ -108,7 +126,10 @@ func (h Handler) handle(ctx context.Context, r *http.Request, log *slog.Logger) 
 		}
 		return nil, 502, failure.withLog(log)
 	}
-	return result, 200, log
+	if result.pending {
+		return result.data, 202, log
+	}
+	return result.data, 200, log
 }
 
 func (f *upstreamFailure) withLog(log *slog.Logger) *slog.Logger {
