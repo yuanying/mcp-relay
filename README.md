@@ -42,7 +42,8 @@ OAuth の上流にはオーナーの資格で、内部サービスには中継�
 
 ### 内部サービス（本棚）
 
-書斎に置く本棚の例です。中継の `servers` に次の項目を追加します。
+書斎の本棚に直接接続する例です。中継の `servers` に次の項目を追加します。
+[gated を経由する場合](docs/adr/0006-authenticate-internal-services.md#認証を前段に任せる内部サービス2026-12-18-追記)は、gated の audience で token を投影し、中継には本棚の `/mcp` だけを許します。
 [家の設定](https://github.com/yuanying/penelope/blob/main/docs/house/config.md#部屋に置く-mcp-サーバー)では `mcp.servers` に同じ ID と許す道具を登録し、書斎の `mcp_servers` に `"bookshelf"` を追加します。
 
 ```json
