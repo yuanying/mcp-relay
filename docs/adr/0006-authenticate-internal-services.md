@@ -52,5 +52,4 @@ HTTPS の証明書を検証し、独自の CA は指定した上流だけで信�
 - [中継の `Handler.handle`](https://github.com/yuanying/mcp-relay/blob/01aa77a3558e6be214b507b87779997a5f0ae2cd/internal/relay/handler.go) と [`session.request`](https://github.com/yuanying/mcp-relay/blob/01aa77a3558e6be214b507b87779997a5f0ae2cd/internal/relay/mcp.go)（2026-12-18 確認）
 - [Kubernetes「ServiceAccount token volume projection」](https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/#serviceaccount-token-volume-projection) と [TokenReviewSpec、TokenReviewStatus](https://kubernetes.io/docs/reference/kubernetes-api/authentication-resources/token-review-v1/)（2026-12-18 確認）
 - [README「内部サービス（本棚）」](../../README.md#内部サービス本棚)（2026-12-18 確認）
-- 本棚アプリからの申し送り「本棚の MCP」（penelope のタスク記録 `PROGRESS.md`、2026-12-18 確認）
 - [中継の `validURL` と `config.openServers`](https://github.com/yuanying/mcp-relay/blob/1f7cd6a301e7c13ace260e755ccf0c22eb7c0f2e/cmd/mcp-relay/config.go) と [`internalService.tools`](https://github.com/yuanying/mcp-relay/blob/1f7cd6a301e7c13ace260e755ccf0c22eb7c0f2e/internal/relay/internal.go)（2026-12-18 確認）
