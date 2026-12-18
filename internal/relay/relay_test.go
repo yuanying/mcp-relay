@@ -256,6 +256,26 @@ func TestProbeUsesExistingGrantToRequestFormOnceAndLogsOnlyApprovalIdentifiers(t
 	}
 }
 
+func TestProbeReturnsSuccessfulToolResultWithoutResultType(t *testing.T) {
+	const result = `{"content":[{"type":"text","text":"no events"}]}`
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var msg rpc
+		if json.NewDecoder(r.Body).Decode(&msg) != nil {
+			t.Error("bad JSON-RPC")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":%s}`, msg.ID, result)
+	}))
+	defer s.Close()
+	u := authorized(t, s)
+	u.config.ElicitationProbe = true
+	w, _ := request(t, u, "call", `{"resident_id":"fern","room_id":"office","name":"list_events","arguments":{}}`)
+	if w.Code != 200 || w.Body.String() != result {
+		t.Fatalf("lost tool result: %d %s", w.Code, w.Body)
+	}
+}
+
 func TestCallLogsOnlyNumericRPCErrorCode(t *testing.T) {
 	s := fakeMCP(t, func(w http.ResponseWriter, r *http.Request, msg rpc) {
 		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"error":{"code":-32602,"message":"private-message","data":{"token":"secret"}}}`, msg.ID)

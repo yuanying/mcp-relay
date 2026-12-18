@@ -64,7 +64,7 @@ func (s *session) probeCall(ctx context.Context, params *toolParams) ([]byte, *u
 		return nil, err
 	}
 	switch result.ResultType {
-	case "complete":
+	case "", "complete":
 		return result.marshal()
 	case string(inputRequired):
 		details := &probeDetails{
