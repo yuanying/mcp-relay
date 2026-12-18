@@ -121,6 +121,9 @@ func (c config) valid() bool {
 		if !id.MatchString(s.ID) || seen[s.ID] || len(s.Scopes) == 0 {
 			return false
 		}
+		if s.Protocol != "" && s.Protocol != relay.StatelessProtocol {
+			return false
+		}
 		seen[s.ID] = true
 		urls := []string{s.URL, s.Issuer, s.AuthorizationURL, s.TokenURL, s.RevokeURL}
 		if s.RegistrationURL != "" {

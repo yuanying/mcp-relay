@@ -127,6 +127,9 @@ func fakeMCP(t *testing.T, tools func(http.ResponseWriter, *http.Request, rpc)) 
 			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"1"}}}`, msg.ID)
 			return
 		}
+		if r.Header.Values("Mcp-Method") != nil || r.Header.Values("Mcp-Name") != nil {
+			t.Error("sent stateless headers on negotiated session")
+		}
 		if r.Header.Get("Mcp-Session-Id") != "session" || r.Header.Get("MCP-Protocol-Version") != "2025-06-18" {
 			t.Error("lost negotiated session")
 		}
